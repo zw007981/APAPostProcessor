@@ -1,0 +1,14 @@
+{
+  "algorithm": "minco_xy_spatial",
+  "version": 1,
+  "outer_row_num": 2,
+  "allow_resteer": true,
+  "parallel": true,
+  "prune": true,
+  "budget": 12,
+  "speed": 2.0,
+  "lateral_accel": 1.086,
+  "shift_seconds": 0.5,
+  "max_dt": 0.025,
+  "max_ds": 0.025
+}

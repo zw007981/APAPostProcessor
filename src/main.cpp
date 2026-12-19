@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <iostream>
 #include <vector>
 
 #include "core/NMPC/vehicle_circle_geometry.h"
 #include "core/collision_check.h"
 #include "scene/planning_scene.h"
+#include "scene/scene_report.h"
 #include "util/logger.h"
 #include "util/trajectory.h"
 #include "util/visualizer.hpp"
@@ -124,20 +126,32 @@ void LogKappaStats(const Trajectory& trajectory, double wheelbase,
     }
 }
 
-int main() {
+int main(int argc, char* argv[]) {
     Logger::SetLogDirectory(std::string(PROJECT_ROOT_DIR) + "/log");
     try {
-        // 按场景配置中的算法配置详情文件（"algorithm" 字段）路由到对应算法
-        // 对比同一数据在不同算法下的效果时，只需改config.json的config_details_path无需改动本文件
-        auto scene = PlanningScene::LoadFromFile(std::string(PROJECT_ROOT_DIR) +
-                                                 "/data/config.json");
-        if (scene == nullptr) {
-            LOG_FMT_ERROR(
-                "Failed to create planning scene from "
-                "data/config.json!!!");
+        // 无参数沿用用户配置。批量回放显式传路径，不改工作区文件。
+        const bool report = argc == 5 && std::string(argv[3]) == "--report";
+        if (argc != 1 && !((argc == 3 || report) &&
+                           std::string(argv[1]) == "--config")) {
+            std::cerr << "usage: apa_post_processor [--config file [--report file]]\n";
+            return 2;
+        }
+        const std::string config = argc == 1
+            ? std::string(PROJECT_ROOT_DIR) + "/data/config.json" : argv[2];
+        const auto start = std::chrono::steady_clock::now();
+        auto scene = PlanningScene::LoadFromFile(config);
+        if (!scene) {
+            LOG_FMT_ERROR("Failed to create planning scene from {}", config);
             return 1;
         }
+        const auto loaded = std::chrono::steady_clock::now();
         const auto result = scene->optimize();
+        const auto finished = std::chrono::steady_clock::now();
+        // 无图模式仍执行同一正式入口，失败也导出诊断。
+        if (report) {
+            WriteSceneReport(argv[4], *scene, result, start, loaded, finished);
+            return result.success ? 0 : 1;
+        }
         // 打印优化摘要：优化前后路径长度与机动段数变化、优化耗时
         scene->printOptimizeSummary();
         // 初始前端路径补全为全量参考轨迹（几何量经微分平坦关系与最快走完

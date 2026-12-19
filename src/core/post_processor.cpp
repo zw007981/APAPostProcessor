@@ -1,6 +1,8 @@
 #include "post_processor.h"
+#include "MINCO_XY/spatial/spatial_route_config.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
@@ -15,14 +17,40 @@
 #include "MINCO_THETA_S/minco_theta_s_solver.h"
 #include "MINCO_THETA_S/minco_theta_s_steer_padding.h"
 #include "MINCO_THETA_S/minco_theta_s_trajectory_sampler.h"
+#include "MINCO_XY/minco_xy_cusp_reshaper.h"
+#include "MINCO_XY/minco_xy_delivery_gate.h"
+#include "MINCO_XY/minco_xy_delivery_retimer.h"
+#include "MINCO_XY/minco_xy_maneuver_melter.h"
+#include "MINCO_XY/minco_xy_maneuver_segmenter.h"
+#include "MINCO_XY/minco_xy_solver.h"
 #include "iLQR/ilqr_solver.h"
 #include "NMPC/vehicle_circle_geometry.h"
 #include "collision_check.h"
 
 namespace apa_post_processor {
 namespace {
-// 优化结果允许的最大碰撞深度 (m)：NMPC 与 MINCO_THETA_S 两条路径共用同一质量门
+// NMPC与MINCO_THETA_S共用的最大碰撞侵入深度，单位m。
 constexpr double kMaxAcceptableCollisionDepth = 0.02;
+// 保持时间域基线的空退火表，仅执行配置给定的最终阶段。
+constexpr std::array<double, 0> ANNEAL_EPSILON_LADDER{};
+
+// 复用上一级的换挡点、时长和内点，保留原方向和边界。
+MincoXySegmentResult RebuildEstimateFromResult(
+    const MincoXySolverResult& result, const MincoXySegmentResult& base) {
+    MincoXySegmentResult rebuilt = base;
+    if (!result.gear_points.empty()) {
+        rebuilt.gear_points = result.gear_points;
+    }
+    for (std::size_t i = 0;
+         i < rebuilt.maneuvers.size() && i < result.durations.size(); ++i) {
+        rebuilt.maneuvers[i].duration = result.durations[i];
+        if (i < result.waypoints.size()) {
+            rebuilt.maneuvers[i].waypoints = result.waypoints[i];
+        }
+    }
+    return rebuilt;
+}
+
 // 从 NMPCConfig 构造 PreprocessingPipelineConfig（过渡期辅助函数）
 PreprocessingPipelineConfig BuildPipelineConfig(const NMPCConfig& nmpc_config) {
     PreprocessingPipelineConfig cfg;
@@ -36,8 +64,8 @@ PreprocessingPipelineConfig BuildPipelineConfig(const NMPCConfig& nmpc_config) {
     cfg.enable_debug_output = nmpc_config.enable_debug_output;
     return cfg;
 }
-// 把离散化产出的 Maneuver 序列展平为 Trajectory（保持原有顺序，逐点携带
-// v/a/delta/delta_dot，未携带时间戳），供可视化与下游消费
+
+// 按段序复制全部轨迹点，保留各点已有的时间戳和运动学量。
 Trajectory FlattenManeuvers(const std::vector<Maneuver>& maneuvers) {
     std::size_t total_points = 0;
     for (const auto& maneuver : maneuvers) {
@@ -52,8 +80,8 @@ Trajectory FlattenManeuvers(const std::vector<Maneuver>& maneuvers) {
     }
     return trajectory;
 }
-// 按弧长比例线性插值两点间的位姿与运动学量（t ∈ [0,1]）；航向角走最短
-// 角差。κ 不在此处插值，由后续 finalize() 统一按 Δθ/Δs 重算
+
+// 按弧长比例插值，航向走最短角差，曲率由finalize重算。
 TrajectoryPoint InterpolatePoint(const TrajectoryPoint& a,
                                  const TrajectoryPoint& b, double t) {
     TrajectoryPoint p(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y),
@@ -75,10 +103,8 @@ TrajectoryPoint InterpolatePoint(const TrajectoryPoint& a,
     }
     return p;
 }
-// 输出等距重采样：MINCO_THETA_S 轨迹按时间等分采样，点距随速度变化（低速蠕动区
-// 1~2cm、高速区可达 10cm）。沿弧长以 DELTA_DIST 为间隔对整条路径重采样：
-// 过密区抽稀、过疏区插值，使输出点距统一到约 5cm（与前端路径一致）；段
-// 首尾锚点始终保留。插值点运动学量按弧长比例线性插值
+
+// 按DELTA_DIST重采样，保留段端点，消除等时采样的点距差异。
 void ResampleToUniformSpacing(std::vector<Maneuver>* maneuvers) {
     if (maneuvers == nullptr) {
         return;
@@ -91,15 +117,17 @@ void ResampleToUniformSpacing(std::vector<Maneuver>* maneuvers) {
         std::vector<TrajectoryPoint> out;
         out.reserve(pts.size());
         out.push_back(pts.front());
-        double carry = 0.0;             // 距上一个发射点的累计弧长
-        double next_s = DELTA_DIST;     // 下一个发射点的目标弧长
+        // carry与next_s均以段首为弧长原点。
+        double carry = 0.0;
+        double next_s = DELTA_DIST;
         for (std::size_t i = 1; i < pts.size(); ++i) {
             const auto& prev = pts[i - 1];
             const auto& cur = pts[i];
             const double seg_len =
                 std::hypot(cur.x - prev.x, cur.y - prev.y);
             if (seg_len < 1e-12) {
-                continue;  // 重合点：跳过
+                // 重合点不增加弧长。
+                continue;
             }
             const double seg_end = carry + seg_len;
             // 沿当前弦按 DELTA_DIST 步长发射插值点
@@ -119,7 +147,8 @@ void ResampleToUniformSpacing(std::vector<Maneuver>* maneuvers) {
         pts = std::move(out);
     }
 }
-// 按节按键覆盖：仅显式出现的字段被写入（缺失保持原值）
+
+// 仅覆盖显式提供的键，缺失时保留原值。
 template <typename T>
 void LoadJsonFieldIfPresent(const nlohmann::json& section, const char* key,
                             T* out) {
@@ -127,7 +156,8 @@ void LoadJsonFieldIfPresent(const nlohmann::json& section, const char* key,
         *out = section[key].get<T>();
     }
 }
-// 取 JSON 节：缺失时返回空对象（后续 contains 恒 false，不产生任何覆盖）
+
+// 缺少配置节时返回空对象，避免覆盖已有参数。
 const nlohmann::json& JsonSectionOrEmpty(const nlohmann::json& details,
                                          const char* name) {
     static const nlohmann::json kEmpty = nlohmann::json::object();
@@ -137,7 +167,7 @@ const nlohmann::json& JsonSectionOrEmpty(const nlohmann::json& details,
     }
     return *it;
 }
-}  // namespace
+}
 PostProcessor::PostProcessor(const VehicleParams& vehicle_params,
                              const VehicleFootprintModel& footprint_model,
                              const ESDFMap& esdf_map)
@@ -159,8 +189,7 @@ PostProcessorResult PostProcessor::optimize(
     // 先填充输出轨迹再统计（final_maneuvers 依赖轨迹内容）
     result.algorithm = "nmpc";
     result.optimized_trajectory = std::move(attempt.nmpc_traj);
-    // 交付曲率统一口径填充（几何 kappa + kappa_kinematic），与 MINCO_THETA_S/iLQR
-    // 交付轨迹语义一致
+    // 按统一口径填充加宽窗几何曲率和运动学曲率。
     if (!result.optimized_trajectory.empty()) {
         result.optimized_trajectory.finalizeKappa(vehicle_params_.wheelbase);
     }
@@ -240,9 +269,8 @@ PostProcessor::AttemptResult PostProcessor::runSingleAttempt(
                         TrajectoryPoint tp(state(0), state(1), state(2));
                         tp.setV(state(3));
                         tp.setDelta(state(4));
-                        // 状态增广模型（7 维）中 a/delta_dot 是状态分量，
-                        // 每个点都有真值；5 维模型中来自控制序列
-                        // （末点无对应控制量）
+                        // 七维模型从各点状态读取加速度和转角速率。
+                        // 五维模型从控制序列读取，末点无对应控制。
                         if (state.size() >= 7) {
                             tp.setA(state(5));
                             tp.setDeltaDot(state(6));
@@ -400,8 +428,8 @@ void LoadiLQRConfigOverrides(const nlohmann::json& details, iLQRConfig* config) 
         throw std::invalid_argument(
             "LoadiLQRConfigOverrides received null config!!!");
     }
-    // 参考构建节：状态幅值边界（v_max/a_max/delta_max/omega_max）的唯一
-    // 权威来源，加载完成后统一同步进 cost/post_stage 的同源字段
+    // 状态幅值上限统一取自reference节。
+    // 加载后同步到代价和后处理的对应字段。
     const auto& reference = JsonSectionOrEmpty(details, "reference");
     LoadJsonFieldIfPresent(reference, "sample_dist",
                            &config->reference_sample_dist);
@@ -516,8 +544,8 @@ void LoadiLQRConfigOverrides(const nlohmann::json& details, iLQRConfig* config) 
     LoadJsonFieldIfPresent(esdf, "active_circle_skip",
                            &config->esdf_active_circle_skip);
     LoadJsonFieldIfPresent(esdf, "skip_margin", &config->esdf_skip_margin);
-    // 后处理节：不接收 omega_max/eta_max 键（由 reference/inner 节统一
-    // 供给）；cleanup/validation 两个嵌套配置不在 JSON 映射范围内
+    // 转角速率等上限由reference和inner节提供。
+    // 此节不映射嵌套的cleanup和validation配置。
     const auto& post_stage = JsonSectionOrEmpty(details, "post_stage");
     LoadJsonFieldIfPresent(post_stage, "epsilon_v",
                            &config->post_epsilon_v);
@@ -569,7 +597,7 @@ void LoadiLQRConfigOverrides(const nlohmann::json& details, iLQRConfig* config) 
     config->synchronizeAmplitudeBounds();
 }
 
-// MINCO_THETA_S 专有字段覆盖项：仅覆盖显式出现的字段，未出现的保持构造默认值
+// 仅覆盖MINCO_THETA_S配置中显式提供的字段。
 void LoadMincoThetaSConfigOverrides(const nlohmann::json& details,
                               MincoThetaSConfig* config) {
     if (config == nullptr) {
@@ -584,14 +612,48 @@ void LoadMincoThetaSConfigOverrides(const nlohmann::json& details,
     LoadJsonFieldIfPresent(esdf, "weight_comf", &config->weight_comf);
 }
 
+// 仅覆盖时间域MINCO_XY配置中显式提供的字段。
+void LoadMincoXyConfigOverrides(const nlohmann::json& details,
+                                MincoXyConfig* config) {
+    if (config == nullptr) {
+        throw std::invalid_argument(
+            "LoadMincoXyConfigOverrides received null config!!!");
+    }
+    // ESDF 双重安全惩罚节（与 MincoXyConfig 扁平字段同名，与
+    // MINCO_THETA_S 保持同一映射口径）
+    const auto& esdf = JsonSectionOrEmpty(details, "esdf");
+    LoadJsonFieldIfPresent(esdf, "margin_safe", &config->margin_safe);
+    LoadJsonFieldIfPresent(esdf, "margin_comf", &config->margin_comf);
+    LoadJsonFieldIfPresent(esdf, "weight_safe", &config->weight_safe);
+    LoadJsonFieldIfPresent(esdf, "weight_comf", &config->weight_comf);
+}
+
 MincoThetaSConfig PostProcessor::DeriveKinematicsConfig(
     const VehicleParams& vehicle_params, const MincoThetaSConfig& minco_theta_s_config) {
     MincoThetaSConfig config = minco_theta_s_config;
     config.wheelbase = vehicle_params.wheelbase;
-    // max_velocity 是 MINCO_THETA_S 路径独立配置量，保持配置原值不覆盖
-    // 加速度上限取双向较小值，保证正向加速与倒车减速都不越界
+    // 保留MINCO_THETA_S配置的速度上限。
+    // 对称加速度上限取加速与制动能力中较小的幅值。
     config.max_acceleration =
         std::min(vehicle_params.max_accel, std::abs(vehicle_params.max_decel));
+    config.max_steer_angle = vehicle_params.max_steer_angle;
+    config.max_steer_rate = vehicle_params.max_steer_rate;
+    return config;
+}
+
+MincoXyConfig PostProcessor::DeriveKinematicsConfig(
+    const VehicleParams& vehicle_params, const MincoXyConfig& minco_xy_config) {
+    MincoXyConfig config = minco_xy_config;
+    config.wheelbase = vehicle_params.wheelbase;
+    // 求解使用对称加速度上限，取加速与制动能力的较小值。
+    // 有限权重的软罚可能留有约束残差，
+    // 因此求解上限预留10%余量。
+    config.max_acceleration =
+        0.9 * std::min(vehicle_params.max_accel,
+                       std::abs(vehicle_params.max_decel));
+    // 交付检查仍使用车辆原始的分方向加减速上限。
+    config.max_accel = vehicle_params.max_accel;
+    config.max_decel = vehicle_params.max_decel;
     config.max_steer_angle = vehicle_params.max_steer_angle;
     config.max_steer_rate = vehicle_params.max_steer_rate;
     return config;
@@ -601,7 +663,7 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
     const Path& init_path, const MincoThetaSConfig& minco_theta_s_config) const {
     PostProcessorResult result;
     const auto t_start = std::chrono::steady_clock::now();
-    // 统一收尾：填充耗时与结果统计后返回（失败分支 optimized_path 为空）
+    // 统一记录耗时和交付统计，失败时路径为空。
     const auto finish = [&result, t_start]() {
         result.total_time_ms = std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - t_start)
@@ -628,12 +690,11 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
         // 世界坐标还原积分的锚点：初始路径首点
         const Eigen::Vector2d start_position{init_path.front().x,
                                              init_path.front().y};
-        // 运动学配置由车辆物理参数派生，全链路（预处理/主求解/融化采样）
-        // 共用同一份，避免跨阶段数值不自洽
-        // 由车辆物理参数派生运动学字段并覆盖到完整配置副本，全链路
-        // （预处理/主求解/融化采样）共用同一份，避免跨阶段数值不自洽
+        // 从车辆参数派生配置副本，避免改写调用方的设置。
+        // 预处理、主求解和融化采样共享同一组运动学限制。
         const MincoThetaSConfig derived =
             DeriveKinematicsConfig(vehicle_params_, minco_theta_s_config);
+        // 后续离散化也按同一轴距恢复转角。
         const BicycleKinematicsExtractor kinematics(derived);
         // 1) 前端解析与分段：换挡打断 + 空间等距降采样
         const MincoThetaSManeuverSegmenter segmenter(derived);
@@ -642,15 +703,16 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
         const MincoThetaSPreprocessor preprocessor(derived);
         const auto pre_result =
             preprocessor.preprocess(estimates, start_position);
+        // 预处理未达到终点要求时，不进入主求解。
         if (!pre_result.success) {
             result.message = "MINCO_THETA_S preprocessing failed (max endpoint error " +
                              std::to_string(pre_result.max_endpoint_error) +
                              " m)";
             return finish();
         }
-        // 预处理粗优化轨迹同步离散化，作为"优化前/优化后"对比的优化前基线：
-        // 与最终输出共用同一套离散化工具、同一采样密度与同一运动学提取器，
-        // 保证两条曲线只相差"主优化 + 机动融化"这一步
+        // 保留粗优化结果作为优化前基线。
+        // 两次采样共用离散化工具、采样密度和运动学提取器，
+        // 便于比较主优化和机动融化带来的变化。
         result.intermediate_traces.emplace_back(
             "minco_theta_s_preprocessed",
             FlattenManeuvers(SampleMincoThetaSTrajectory(
@@ -670,20 +732,20 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
         const auto melt_result = melter.meltAndPrune(
             solve_result.trajectory, estimates, start_position, kinematics);
         Path optimized = melt_result.path;
+        // 空路径无法重切方向或验证终点。
         if (optimized.empty()) {
             result.message = "MINCO_THETA_S melt produced empty path";
             return finish();
         }
-        // 4.2) 按 v 符号游程重切机动段：忠实于实际运动方向（几何特征），
-        // 与求解器 estimate 标签解耦；段内方向反转处切分为独立 maneuver
-        // （如揉库段内部的退-进-退微调），使输出 Path 段数与轨迹的
-        // "物理方向段数"（countDirectionRuns）口径一致
+        // 按速度符号重切机动段，避免沿用初值的方向标签。
+        // 揉库时同一段内可能先倒车、再前进、再倒车，
+        // 每次实际反向都要计入输出段数。
         ResegmentByVelocityDirection(&optimized, derived.v_epsilon);
-        // 4.5) 停驻窗口"停-打轮-走"合法化改写：净 Δθ 很小的换挡停驻窗口
-        // （θ̇≠0 且 δ 翻转的伪影）改写为 v=0、θ 冻结、δ 按 ≤δ̇_max 有界
-        // 过渡；净 Δθ 超阈值的真实 pivot 窗口保持原样（阿克曼车辆无原地
-        // 转向能力，合法执行需多点掉头，登记为已知边界）
+        // 换挡窗口的净航向变化较小时，保持零速和车头方向，
+        // 按转角速率上限过渡。真实的原地转向窗口不作改写，
+        // 阿克曼车辆需要通过多次换挡完成这类转向。
         MincoThetaSConfig padding_config = derived;
+        // 停驻打轮遵守车辆的实际转角和速率上限。
         padding_config.pad_steer_angle = vehicle_params_.max_steer_angle;
         padding_config.pad_steer_rate = vehicle_params_.max_steer_rate;
         const auto padding_stats =
@@ -712,8 +774,8 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
                              " m exceeds threshold, rejecting";
             return finish();
         }
-        // 终点精度以采样后路径末点相对初始路径末点（即停车目标位姿）度量；
-        // 阈值复用主求解器的双指标收敛判据，与 MINCO_THETA_S 收敛定义保持一致
+        // 以输入路径末点作为停车目标，检查采样后的终点位姿。
+        // 位置和航向阈值与主求解器的收敛判据一致。
         const double terminal_pos_err =
             std::hypot(optimized.back().x - init_path.back().x,
                        optimized.back().y - init_path.back().y);
@@ -729,16 +791,16 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
                              " deg exceeds tolerance, rejecting";
             return finish();
         }
-        // 5.5) 输出等距重采样：MINCO_THETA_S 按时间等分采样，低速蠕动区点距仅
-        // 1~2cm，几何曲率 κ=Δθ/Δs 被放大；按前端路径等距间隔 DELTA_DIST
-        // 对整条路径抽稀过密点，恢复输出点距（输出给控制的路径间隔与前端一致）
+        // 低速段等时采样的点距可能只有1～2 cm。
+        // 点距过小会放大差分曲率中的航向误差。
+        // 按前端间隔DELTA_DIST重采样后再计算曲率。
         ResampleToUniformSpacing(&optimized.getManeuvers());
         optimized.finalize();
-        // 填充 MINCO_THETA_S 轨迹视图（与输出 Path 同序采样点，
-        // 携带 v/a/delta/delta_dot，未携带时间戳），供可视化与下游消费
+        // 将重采样后的各段依次展平，
+        // 保留运动学量和已有时间戳，供绘图及下游使用。
         result.optimized_trajectory = FlattenManeuvers(optimized.getManeuvers());
-        // 交付曲率统一口径填充：kappa 覆盖 Path::finalize 的窄窗值为加宽窗
-        // 几何口径，kappa_kinematic 按 tanδ/L 填充，与 NMPC/iLQR 交付一致
+        // 用加宽窗几何曲率覆盖路径的窄窗差分值。
+        // 运动学曲率按前轮转角正切值除以轴距计算。
         result.optimized_trajectory.finalizeKappa(vehicle_params_.wheelbase);
         result.optimized_path = std::move(optimized);
         result.success = true;
@@ -754,6 +816,203 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
     } catch (const std::exception& e) {
         LOG_FMT_WARN("optimizeMincoThetaS exception: {}", e.what());
         result.message = std::string("MINCO_THETA_S attempt failed: ") + e.what();
+    }
+    return finish();
+}
+
+PostProcessorResult PostProcessor::optimizeMincoXy(
+    const Path& init_path, const MincoXyConfig& minco_xy_config) const {
+    PostProcessorResult result;
+    const auto t_start = std::chrono::steady_clock::now();
+    // 统一记录耗时和交付统计，失败时路径为空。
+    const auto finish = [&result, t_start]() {
+        result.total_time_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - t_start)
+                                   .count();
+        result.algorithm = "minco_xy";
+        result.output_level = result.success ? OutputLevel::kFullSuccess
+                                             : OutputLevel::kFallback;
+        // 有轨迹时按速度符号统计物理方向段数。
+        // 失败且没有轨迹时使用路径的机动段标签。
+        result.final_maneuvers =
+            result.optimized_trajectory.empty()
+                ? static_cast<int>(result.optimized_path.numManeuvers())
+                : result.optimized_trajectory.countDirectionRuns();
+        result.final_length = result.optimized_path.length();
+        return result;
+    };
+    try {
+        // 空路径无法提取起点锚点，直接显式失败
+        if (init_path.empty()) {
+            result.message = "MINCO_XY input path is empty";
+            return finish();
+        }
+        // 运动学配置由车辆物理参数派生覆盖（配置内默认值仅 bring-up
+        // 占位、不是生产口径），全链路共用同一份派生配置
+        const MincoXyConfig derived =
+            DeriveKinematicsConfig(vehicle_params_, minco_xy_config);
+        // 换挡邻域重塑默认关闭。
+        // 启用后，对差商峰值超限的邻域重建路径。
+        // 重建不可行时显式失败。
+        Path planned_path = init_path;
+        if (derived.cusp_reshape_enabled == 1) {
+            const MincoXyCuspReshaper reshaper(derived);
+            const MincoXyReshapeResult reshape_result =
+                reshaper.reshape(init_path, esdf_map_, footprint_model_);
+            if (!reshape_result.success) {
+                result.message = "MINCO_XY reshape failed: " +
+                                 reshape_result.failure_detail;
+                return finish();
+            }
+            planned_path = reshape_result.path;
+        }
+        // 按换挡点切段后，用梯形速率剖面赋时并等时分片。
+        // 低速换挡附近的空间采样更密，首末边界采用蠕行速度。
+        const MincoXyManeuverSegmenter segmenter(derived);
+        const MincoXySegmentResult estimate = segmenter.segment(planned_path);
+        // 退火表为空时只有最终阶段。任一级失败都保留诊断。
+        MincoXySolverResult solve_result;
+        {
+            std::vector<double> ladder;
+            ladder.reserve(ANNEAL_EPSILON_LADDER.size() + 1);
+            for (const double stage_epsilon : ANNEAL_EPSILON_LADDER) {
+                if (stage_epsilon > derived.epsilon_g * (1.0 + 1e-9)) {
+                    ladder.push_back(stage_epsilon);
+                }
+            }
+            ladder.push_back(derived.epsilon_g);
+            MincoXySegmentResult stage_estimate = estimate;
+            int total_iterations = 0;
+            int total_restarts = 0;
+            for (const double stage_epsilon : ladder) {
+                MincoXyConfig stage_config = derived;
+                stage_config.epsilon_g = stage_epsilon;
+                // 末级把停滞判据收紧到1e-6，
+                // 使冗余段有机会继续收缩到修剪阈值以下。
+                // 早期阶段保留原配置的停滞容忍度。
+                if (stage_epsilon == ladder.back()) {
+                    stage_config.solver_lbfgs_delta = 1e-6;
+                }
+                const MincoXySolver stage_solver(stage_config);
+                solve_result =
+                    stage_solver.solve(stage_estimate, esdf_map_,
+                                       footprint_model_);
+                total_iterations += solve_result.lbfgs_iterations;
+                total_restarts += solve_result.lbfgs_restarts;
+                if (!solve_result.success) {
+                    break;
+                }
+                if (stage_epsilon != ladder.back()) {
+                    stage_estimate =
+                        RebuildEstimateFromResult(solve_result,
+                                                  stage_estimate);
+                }
+            }
+            // 迭代/重启计数按各级累加（末级结果字段只含本级工作量）
+            solve_result.lbfgs_iterations = total_iterations;
+            solve_result.lbfgs_restarts = total_restarts;
+        }
+        MincoXyDiagnostics& diagnostics = result.minco_xy_diagnostics;
+        diagnostics.solver_status = static_cast<int>(solve_result.status);
+        diagnostics.solver_detail = solve_result.failure_detail;
+        diagnostics.lbfgs_iterations = solve_result.lbfgs_iterations;
+        diagnostics.lbfgs_restarts = solve_result.lbfgs_restarts;
+        diagnostics.final_cost = solve_result.final_cost;
+        diagnostics.jerk_energy = solve_result.cost_breakdown.jerk_energy;
+        diagnostics.time_regularization =
+            solve_result.cost_breakdown.time_regularization;
+        diagnostics.feasibility_penalty =
+            solve_result.cost_breakdown.feasibility_penalty;
+        diagnostics.esdf_penalty = solve_result.cost_breakdown.esdf_penalty;
+        diagnostics.max_velocity_violation =
+            solve_result.violations.velocity.max_violation;
+        diagnostics.max_tangential_accel_violation =
+            solve_result.violations.tangential_accel.max_violation;
+        diagnostics.max_normal_accel_violation =
+            solve_result.violations.normal_accel.max_violation;
+        diagnostics.max_curvature_violation =
+            solve_result.violations.curvature.max_violation;
+        diagnostics.max_steer_rate_violation =
+            solve_result.violations.steer_rate.max_violation;
+        diagnostics.max_esdf_safe_violation =
+            solve_result.violations.esdf_safe.max_violation;
+        diagnostics.max_esdf_comfort_violation =
+            solve_result.violations.esdf_comfort.max_violation;
+        diagnostics.terminal_position_error =
+            solve_result.terminal_position_error;
+        diagnostics.terminal_heading_error_deg =
+            solve_result.terminal_heading_error_deg;
+        if (!solve_result.success || !solve_result.trajectory.has_value()) {
+            result.message =
+                "MINCO_XY solve failed: status=" +
+                std::to_string(static_cast<int>(solve_result.status)) +
+                ", detail=" + solve_result.failure_detail;
+            return finish();
+        }
+        // 主求解收敛后，融化并修剪冗余机动，再重定时换挡窗口。
+        const MincoXyManeuverMelter melter(derived);
+        const MincoXyMeltResult melt_result = melter.melt(solve_result);
+        diagnostics.pruned_count = melt_result.removed_count;
+        diagnostics.dwell_window_count =
+            static_cast<int>(melt_result.dwell_windows.size());
+        diagnostics.dwell_time_total = melt_result.dwell_time_total;
+        diagnostics.delta_time_total = melt_result.delta_time_total;
+        if (!melt_result.failure_detail.empty() ||
+            melt_result.trajectory.empty()) {
+            result.message =
+                "MINCO_XY melt failed: " +
+                (melt_result.failure_detail.empty()
+                     ? std::string("空轨迹")
+                     : melt_result.failure_detail);
+            return finish();
+        }
+        // 在几何固定的条件下重定时，约束角速率、速率和加速度。
+        // 停驻窗口内若转角速率超限，整段等比减速以保持斜坡。
+        // 重定时失败时直接上报。
+        const MincoXyDeliveryRetimer retimer(derived);
+        const MincoXyRetimerResult retime_result =
+            retimer.retime(melt_result.trajectory, melt_result.dwell_windows);
+        if (!retime_result.success) {
+            result.message =
+                "MINCO_XY retime failed: " + retime_result.failure_detail;
+            return finish();
+        }
+        // 对重定时后的稠密轨迹执行独立交付检查。
+        // 使用重定时器同步缩放后的停驻窗口。
+        // 检查失败不交付，也不回退。
+        const TrajectoryPoint goal(init_path.back().x, init_path.back().y,
+                                   init_path.back().theta);
+        const MincoXyDeliveryGate gate(derived);
+        const MincoXyDeliveryGateResult gate_result =
+            gate.validate(retime_result.trajectory,
+                          retime_result.dwell_windows, goal, esdf_map_,
+                          footprint_model_);
+        diagnostics.gate_passed = gate_result.passed;
+        diagnostics.gate_max_intrusion = gate_result.max_intrusion_depth;
+        for (const std::string& failure : gate_result.failures) {
+            diagnostics.gate_detail += failure + "; ";
+        }
+        if (!gate_result.passed) {
+            result.message = "MINCO_XY delivery gate failed: " +
+                             diagnostics.gate_detail;
+            return finish();
+        }
+        // 6) 输出装配：交付轨迹 + 修剪后几何路径；曲率按交付统一口径
+        // 填充（加宽窗几何 kappa + tanδ/L 的 kappa_kinematic）
+        result.optimized_trajectory = retime_result.trajectory;
+        result.optimized_trajectory.finalizeKappa(vehicle_params_.wheelbase);
+        result.optimized_path = melt_result.path;
+        result.success = true;
+        result.message =
+            "MINCO_XY converged (lbfgs_iterations=" +
+            std::to_string(diagnostics.lbfgs_iterations) + ", pruned=" +
+            std::to_string(diagnostics.pruned_count) + ", dwell windows=" +
+            std::to_string(diagnostics.dwell_window_count) +
+            ", total delta time=" +
+            std::to_string(diagnostics.delta_time_total) + " s)";
+    } catch (const std::exception& e) {
+        LOG_FMT_WARN("optimizeMincoXy exception: {}", e.what());
+        result.message = std::string("MINCO_XY attempt failed: ") + e.what();
     }
     return finish();
 }
@@ -778,14 +1037,14 @@ bool PostProcessor::PreferControlCandidate(const PostProcessorResult& melt,
 PostProcessorResult PostProcessor::optimizeiLQR(
     const Path& init_path, const iLQRConfig& ilqr_config) const {
     PostProcessorResult result = optimizeiLQRDualCandidate(init_path, ilqr_config);
-    // RS 短接失败回退：短接是一次**组合式不连续**的同伦类重选——
-    // 转弯半径微变就可能选中完全不同的拼接对，产出几何上合法但
-    // 求解器启动不了的参考，因此它天然不具备单调性。不能靠调参避开
-    // 这个风险（那只是在现有数据集上过拟合），而是用失败重试把它堆回
-    // 单调：短接不成则以未短接参考重跑一遍，保证不会比关闭短接更差
+    // RS短接的拼接点可能随转弯半径微调而改变。
+    // 即使短接几何可行，求解器也可能无法启动。
+    // 启用短接且求解失败时，使用未经短接的参考路径重试。
     if (ilqr_config.rs_cap_ratio > 0.0 && !result.success) {
+        // 只在重试的配置副本中关闭短接。
         iLQRConfig no_shortcut_config = ilqr_config;
         no_shortcut_config.rs_cap_ratio = 0.0;
+        // 保留原有双候选策略，避免同时改变比较条件。
         PostProcessorResult fallback =
             optimizeiLQRDualCandidate(init_path, no_shortcut_config);
         LOG_FMT_INFO(
@@ -804,13 +1063,13 @@ PostProcessorResult PostProcessor::optimizeiLQRDualCandidate(
     if (!ilqr_config.dual_candidate_select) {
         return optimizeiLQRSinglePass(init_path, ilqr_config);
     }
-    // RS 短接对两个候选是完全相同的纯函数（同输入路径、同 rs_shortcut
-    // 配置、同幅值钳制），提升到编排层只算一次；下发配置的 cap_ratio
-    // 置零，防止 SinglePass 内部重复短接（clampToVehicleParams 幂等，
-    // SinglePass 内二次钳制无副作用）
+    // 两个候选的输入、短接配置和车辆限制相同。
+    // 只在此处计算一次RS短接，下发时关闭单遍内部的短接。
+    // 车辆限值钳制是幂等的，可在单遍内再次执行。
     Path shared_input = init_path;
     iLQRConfig shared_config = ilqr_config;
     if (ilqr_config.rs_cap_ratio > 0.0) {
+        // 短接使用与后续求解相同的前轮转角上限。
         shared_config.clampToVehicleParams(vehicle_params_);
         Path shortcut = ShortcutShiftPoints(
             init_path, esdf_map_, footprint_model_, vehicle_params_.wheelbase,
@@ -822,8 +1081,8 @@ PostProcessorResult PostProcessor::optimizeiLQRDualCandidate(
         shared_input = std::move(shortcut);
         shared_config.rs_cap_ratio = 0.0;
     }
-    // 候选一：配置原样（融化开）；候选二：退火率 ≈1（融化机制实际关闭，
-    // 与调参矩阵的 nomelt_control 同一语义）
+    // 第一组沿用原配置进行融化。
+    // 第二组将退火率设为接近1，作为关闭融化的对照。
     PostProcessorResult melt = optimizeiLQRSinglePass(shared_input, shared_config);
     iLQRConfig control_config = shared_config;
     control_config.outer_anneal_gamma = 0.999;
@@ -859,4 +1118,74 @@ PostProcessorResult PostProcessor::optimizeiLQRSinglePass(
     result.output_level = ilqr_result.output_level;
     return result;
 }
-}  // namespace apa_post_processor
+
+// 统一装配、求解与交付。只有完整通过的时间轴才会写入公开轨迹。
+PostProcessorResult PostProcessor::optimizeSpatial(
+    const Path& path, const GridMap& grid, const SpatialRouteConfig& config) const {
+    const auto begin = std::chrono::steady_clock::now();
+    PostProcessorResult result;
+    result.algorithm = "minco_xy_spatial";
+    try {
+        result.effective_config = config.effective(vehicle_params_);
+        if (config.outer_row_num != footprint_model_.getOuterRowNum()) {
+            throw std::invalid_argument("场景外圆与配置不一致");
+        }
+        const auto input = config.assemble(path, vehicle_params_);
+        const SpatialPlanner planner(grid, vehicle_params_, footprint_model_);
+        const auto plan = std::make_shared<TopologyResult>(
+            planner.plan(input, config.resolve(vehicle_params_)));
+        result.spatial_result = plan;
+        if (!plan->timeline || plan->samples.empty()) {
+            const auto& first = plan->candidates.front();
+            result.message = first.stage + " " + first.rejection;
+        } else {
+            // 不对稠密采样调用Path方向推断，短段与停驻由时间轴界定。
+            Trajectory trajectory;
+            trajectory.reserve(plan->samples.size());
+            for (const auto& s : plan->samples) {
+                TrajectoryPoint point(s[1], s[2], s[3]);
+                point.setT(s[0]);
+                point.setV(s[4]);
+                point.setA(s[5]);
+                point.setDelta(s[6]);
+                point.setDeltaDot(s[7]);
+                trajectory.push_back(std::move(point));
+            }
+            trajectory.finalizeKappa(vehicle_params_.wheelbase);
+            Path output;
+            auto& legs = output.getManeuvers();
+            legs.reserve(plan->timeline->motions().size());
+            size_t cursor = 0;
+            for (const auto& motion : plan->timeline->motions()) {
+                while (cursor < trajectory.size() &&
+                       trajectory[cursor].getT() < motion.begin) {
+                    ++cursor;
+                }
+                const size_t start = cursor;
+                while (cursor < trajectory.size() &&
+                       trajectory[cursor].getT() <= motion.end) {
+                    ++cursor;
+                }
+                std::vector<TrajectoryPoint> points(trajectory.begin() + start,
+                                                    trajectory.begin() + cursor);
+                legs.emplace_back(std::move(points), motion.geometry.gear > 0
+                    ? Direction::FORWARD : Direction::BACKWARD);
+            }
+            const auto& selected = plan->candidates.at(plan->selected);
+            result.final_maneuvers = static_cast<int>(legs.size());
+            result.final_length = selected.length;
+            result.message = plan->selected != 0 ? "reconnected" :
+                selected.choice == SpatialChoice::ORIGINAL ? "original" : "optimized";
+            result.optimized_path = std::move(output);
+            result.optimized_trajectory = std::move(trajectory);
+            result.output_level = OutputLevel::kFullSuccess;
+            result.success = true;
+        }
+    } catch (const std::exception& error) {
+        result.message = std::string("input ") + error.what();
+    }
+    result.total_time_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - begin).count();
+    return result;
+}
+}

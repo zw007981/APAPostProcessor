@@ -7,7 +7,9 @@
 #include "../util/logger.h"
 #include "minco_theta_s_planning_scene.h"
 #include "ilqr_planning_scene.h"
+#include "minco_xy_planning_scene.h"
 #include "nmpc_planning_scene.h"
+#include "spatial_planning_scene.h"
 
 namespace apa_post_processor {
 PlanningScene::PlanningScene(std::unique_ptr<Config> config)
@@ -51,7 +53,7 @@ std::unique_ptr<PlanningScene> PlanningScene::LoadFromFile(
                       config_file_path);
         return nullptr;
     }
-    if (!config_json.contains("config_details_path")) {
+    if (!config_json.contains("config_details_path") || !config_json.at("config_details_path").is_string()) {
         LOG_FMT_ERROR(
             "PlanningScene::LoadFromFile: {} misses config_details_path!!!",
             config_file_path);
@@ -63,7 +65,7 @@ std::unique_ptr<PlanningScene> PlanningScene::LoadFromFile(
     auto details_json = nlohmann::json();
     if (DataLoader::LoadJsonFile(details_path, details_json) !=
             LoadResult::SUCCESS ||
-        !details_json.contains("algorithm")) {
+        !details_json.contains("algorithm") || !details_json.at("algorithm").is_string()) {
         LOG_FMT_ERROR(
             "PlanningScene::LoadFromFile: algorithm config details {} "
             "unreadable or misses algorithm field!!!",
@@ -80,6 +82,12 @@ std::unique_ptr<PlanningScene> PlanningScene::LoadFromFile(
     if (algorithm == "ilqr") {
         return ILQRPlanningScene::LoadFromFile(config_file_path);
     }
+    if (algorithm == "minco_xy_spatial") {
+        return SpatialPlanningScene::LoadFromFile(config_file_path);
+    }
+    if (algorithm == "minco_xy") {
+        return MincoXyPlanningScene::LoadFromFile(config_file_path);
+    }
     LOG_FMT_ERROR(
         "PlanningScene::LoadFromFile: unknown algorithm \"{}\" in {}!!!",
         algorithm, details_path);
@@ -92,7 +100,9 @@ bool PlanningScene::init(const std::string& config_file_path) {
         auto config_json = nlohmann::json();
         const auto load_result =
             DataLoader::LoadJsonFile(config_file_path, config_json);
-        (void)load_result;
+        if (load_result != LoadResult::SUCCESS || !config_json.contains("data_file_path")) {
+            return false;
+        }
         const auto data_file_path =
             config_json["data_file_path"].get<std::string>();
         // 先加载算法配置详情（footprint 模型依赖其中的 outer_row_num），
@@ -105,8 +115,9 @@ bool PlanningScene::init(const std::string& config_file_path) {
         }
         // 从数据文件加载 protobuf
         auto optimize_request = ::apa::post_processor::OptimizeRequest();
-        (void)DataLoader::LoadProtoFromJsonFile(data_file_path,
-                                                optimize_request);
+        if (DataLoader::LoadProtoFromJsonFile(data_file_path, optimize_request) != LoadResult::SUCCESS) {
+            return false;
+        }
         // 提取车辆参数
         vehicle_params_ = VehicleParams::FromProto(optimize_request.vehicle());
         LOG_FMT_INFO("Load config from {}, vehicle params: {}",
@@ -118,7 +129,7 @@ bool PlanningScene::init(const std::string& config_file_path) {
         // 初始路径
         init_path_ = Path::FromProto(optimize_request.initial_path());
         // 车辆圆形分解模型：外圆行数取自算法配置（碰撞模型参数，影响
-        // MINCO_THETA_S/NMPC 两条链路的 ESDF 惩罚与合法性校验）
+        // MINCO_THETA_S/NMPC/iLQR/MINCO_XY 各链路的 ESDF 惩罚与合法性校验）
         footprint_model_ = std::make_unique<VehicleFootprintModel>(
             vehicle_params_, /*heading_sample_num=*/233, /*inner_row_num=*/2,
             config_->outer_row_num);

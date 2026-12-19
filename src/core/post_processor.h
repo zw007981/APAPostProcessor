@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
@@ -8,6 +9,7 @@
 #include "../util/path.h"
 #include "../util/trajectory.h"
 #include "MINCO_THETA_S/minco_theta_s_config.h"
+#include "MINCO_XY/minco_xy_config.h"
 #include "iLQR/apa_ilqr_solver.h"
 #include "iLQR/ilqr_config.h"
 #include "iLQR/ilqr_post_stage.h"
@@ -16,33 +18,69 @@
 #include "NMPC/preprocessing_to_ocp_converter.h"
 
 namespace apa_post_processor {
+struct SpatialRouteConfig;
+struct TopologyResult;
 
 // 输出级别：描述优化器最终输出的质量等级。
 enum class OutputLevel {
-    kFallback = 0,   // 回退原始路径（求解失败，降级到 A* 输入）
-    kDegraded = 1,   // 降级输出（如 iLQR 阶段一解、NMPC 末次迭代）
-    kFullSuccess = 2  // 完全成功（如 iLQR 阶段二精化解）
+    // 求解失败或回退，是否有交付须检查success。
+    kFallback = 0,
+    // 降级输出，例如iLQR阶段一解。
+    kDegraded = 1,
+    // 完整交付，例如iLQR阶段二精化解。
+    kFullSuccess = 2
 };
 
-// 后处理完整链路结果：包含最终路径、状态机、是否使用重试与耗时。
-//
-// 设计约定（2026-08 重构）：
-// - optimized_trajectory + algorithm 是「生产输出层」：无论哪种算法，
-//   运行结束后只产生一条最终轨迹，调用方无需按算法名 switch 取不同字段。
-// - intermediate_traces 是「诊断/审计层」：收纳预处理中间产物、阶段一
-//   中间解等调试用轨迹，按名存取，不再每个中间产物占用独立成员字段。
+// MINCO_XY 链路的求解与交付诊断摘要。仅 optimizeMincoXy 填充，其余
+// 路径不触碰；供四数据集诊断面板、失败归因与后续系统调参消费
+struct MincoXyDiagnostics {
+    // 求解终止状态（MincoXySolverStatus 的整数值；-1 = 未进入求解）
+    int solver_status{-1};
+    // 求解失败说明（成功时空字符串）
+    std::string solver_detail;
+    // 实际执行的 L-BFGS 迭代与重启次数
+    int lbfgs_iterations{0};
+    int lbfgs_restarts{0};
+    // 最终（失败时为最后一次有效求值）总代价与四类分解
+    double final_cost{0.0};
+    double jerk_energy{0.0};
+    double time_regularization{0.0};
+    double feasibility_penalty{0.0};
+    double esdf_penalty{0.0};
+    // 五类可行性约束与 ESDF 双标准的最大违反（≤0 表示全部满足）
+    double max_velocity_violation{0.0};
+    double max_tangential_accel_violation{0.0};
+    double max_normal_accel_violation{0.0};
+    double max_curvature_violation{0.0};
+    double max_steer_rate_violation{0.0};
+    double max_esdf_safe_violation{0.0};
+    double max_esdf_comfort_violation{0.0};
+    // 终点位置误差 (m) 与航向误差 (°)：求解器复算值
+    double terminal_position_error{0.0};
+    double terminal_heading_error_deg{0.0};
+    // 融化统计：剔除的冗余段数、停驻窗口数与停驻/时长增量合计
+    int pruned_count{0};
+    int dwell_window_count{0};
+    double dwell_time_total{0.0};
+    double delta_time_total{0.0};
+    // 交付门结果：是否通过、最大碰撞侵入与失败项摘要
+    bool gate_passed{false};
+    double gate_max_intrusion{0.0};
+    std::string gate_detail;
+};
+
+// 各算法共用一条最终轨迹，调用方通过algorithm识别来源。
+// 中间结果按名称保存，仅供诊断与审计。
 struct PostProcessorResult {
-    // ========== 生产输出层（Phase 1 新增，Phase 3 起为唯一输出入口）==========
-    // 本次运行的最终优化轨迹（含时间戳与全部运动学量 v/a/δ/δ̇）
+    // 最终轨迹包含时间戳、速度、加速度、转角和转角速率。
     Trajectory optimized_trajectory;
-    // 产出该轨迹的算法标识："nmpc" / "minco_theta_s" / "ilqr"
+    // 产出该轨迹的算法标识，空间候选为minco_xy_spatial。
     std::string algorithm;
     // 输出级别：2=完全成功, 1=降级, 0=回退
     OutputLevel output_level{OutputLevel::kFallback};
 
-    // ========== 诊断/审计层（Phase 2 起填充） ==========
-    // 中间产物轨迹集合：按名存取（如 "preprocessed" / "minco_theta_s_preprocessed" /
-    // "ilqr_stage_one"），供调试与审计消费；生产路径不依赖此字段
+    // 按名称保存预处理轨迹和阶段性解，例如ilqr_stage_one。
+    // 生产输出不依赖这些中间轨迹。
     std::vector<std::pair<std::string, Trajectory>> intermediate_traces;
 
     // ========== 通用字段 ==========
@@ -56,12 +94,17 @@ struct PostProcessorResult {
     std::string message;
     // 端到端总耗时(ms)
     double total_time_ms = 0.0;
-    // 最终物理方向段数（换挡次数）：按扁平化轨迹 v 变号统计（多项式段内
-    // 过冲如实计入）；轨迹缺失（失败/回退分支）时回退为 Path 机动段
-    // 标签数
+    // 物理方向段数，包含段内反向。空间链按选中时间轴计数，
+    // 其它算法按速度符号游程统计，无轨迹时使用路径段数。
     int final_maneuvers = 0;
     // 最终路径长度
     double final_length = 0.0;
+    // MINCO_XY 链路诊断摘要（仅 optimizeMincoXy 填充）
+    MincoXyDiagnostics minco_xy_diagnostics;
+    // 空间链的实际生效参数，不包含外部验收期望。
+    nlohmann::json effective_config;
+    // 共享只读的连续时间轴与逐候选诊断，失败时可保留淘汰记录。
+    std::shared_ptr<const TopologyResult> spatial_result;
 };
 
 // 自适应间隔重试配置。
@@ -76,25 +119,22 @@ struct AdaptiveRetryConfig {
     std::vector<bool> use_static_corridor_flags = {false, false};
 };
 
-// 由算法配置详情 JSON 加载 iLQRConfig 专有字段覆盖项：仅覆盖显式出现的字段，
-// 未出现的保持构造默认值。JSON 节的组织与 C++ 子配置同构
-// （reference/solver.{inner,outer,cost}/esdf/post_stage），但 cost 节不接收
-// 幅值边界键、post_stage 节不接收 ω/η 上限键——它们在 JSON 层同样以
-// reference/inner 节为单一权威来源，加载完成后经 synchronizeAmplitudeBounds()
-// 同步进全部消费方。post_stage.prune/post_stage.validation 两个嵌套配置
-// 不在 JSON 映射范围内（工程标定量，代码侧配置）。config 为空指针抛
-// std::invalid_argument
+// 按JSON覆盖显式提供的iLQR字段，空配置指针抛invalid_argument。
+// 幅值上限取自reference和inner，加载后统一同步。
+// 后处理的嵌套修剪和验收配置不从JSON读取。
 void LoadiLQRConfigOverrides(const nlohmann::json& details, iLQRConfig* config);
 
-// 由算法配置详情 JSON 加载 MincoThetaSConfig 专有字段覆盖项：仅覆盖显式出现的
-// 字段，未出现的保持构造默认值。JSON 节与 MincoThetaSConfig 扁平字段同名同构
-// （当前映射 esdf 节的 margin_safe/margin_comf/weight_safe/weight_comf），
-// 后续新增字段按同模式在函数内登记即可。config 为空指针抛
-// std::invalid_argument
+// 按ESDF节覆盖MINCO_THETA_S的安全、舒适余量及权重。
+// 缺少的字段保留原值，空配置指针抛invalid_argument。
 void LoadMincoThetaSConfigOverrides(const nlohmann::json& details,
                               MincoThetaSConfig* config);
 
-// 后处理器：NMPC/MINCO_THETA_S/iLQR 三条并列后处理链路的完整编排器。
+// 按ESDF节覆盖时间域MINCO_XY的安全、舒适余量及权重。
+// 缺少的字段保留原值，空配置指针抛invalid_argument。
+void LoadMincoXyConfigOverrides(const nlohmann::json& details,
+                                MincoXyConfig* config);
+
+// 各后处理算法的统一入口，按场景使用独立配置。
 class PostProcessor {
    public:
     // 使用车辆参数、车辆 footprint 模型与 ESDF 地图构造后处理器。
@@ -105,19 +145,22 @@ class PostProcessor {
     PostProcessorResult optimize(
         const Path& init_path, const NMPCConfig& nmpc_config,
         const AdaptiveRetryConfig& retry_config = AdaptiveRetryConfig{}) const;
-    // 执行 MINCO_THETA_S 后处理链路：Path →
-    // MincoThetaSManeuverSegmenter → MincoThetaSPreprocessor →
-    // MincoThetaSSolver → MincoThetaSManeuverMelter，与 NMPC 路径并列
-    // 且互不影响（不读取也不修改任何 NMPC 配置状态）。
+    // MINCO_THETA_S依次分段、预处理、求解和融化。
+    // 各阶段共用按车辆参数派生的配置。
     PostProcessorResult optimizeMincoThetaS(
         const Path& init_path, const MincoThetaSConfig& minco_theta_s_config = MincoThetaSConfig{}) const;
-    // 执行 iLQR 后处理链路：Path → iLQRReferenceBuilder（重采样/初值/打靶
-    // 布设）→ ApaILQRSolver 阶段一全局软化求解 → iLQRPostStage 后处理与阶段二
-    // 门控精化 → 分级候选输出（阶段二精化 → 阶段一降级 → 原始 A* 回退），
-    // 与 NMPC/MINCO_THETA_S 路径并列且互不影响。两个优化候选共用同一合法性门，触发
-    // 原始 A* 回退时 success=false、optimized_path/ilqr_traj 为空，message
-    // 携带结构化诊断（失败阶段 + 失败项 + 量化值/阈值 + 降级原因）；降级
-    // 候选输出时 success=true 且 message 如实反映降级级别
+    // 时间域MINCO_XY依次分段、求解、融化并重定时。
+    // 求解、停驻或稠密交付检查失败时清空输出，不回退。
+    // message说明原因，minco_xy_diagnostics保存分项诊断。
+    PostProcessorResult optimizeMincoXy(
+        const Path& init_path,
+        const MincoXyConfig& minco_xy_config = MincoXyConfig{}) const;
+    // 独立空间路由，静态栅格用于车身连续复验。
+    PostProcessorResult optimizeSpatial(const Path& path,const GridMap& grid,
+                                        const SpatialRouteConfig& config) const;
+    // iLQR从重采样的参考路径构造多重打靶节点。
+    // 阶段二精化解与阶段一降级解共用合法性检查。
+    // 回退到原始路径时报告失败并清空交付，message记录原因。
     PostProcessorResult optimizeiLQR(
         const Path& init_path, const iLQRConfig& ilqr_config = iLQRConfig{}) const;
     // 双候选择优规则（L7.2）：成功优先 → maneuver 数少优先 → 长度短
@@ -153,22 +196,27 @@ class PostProcessor {
                                        int retry_idx);
 
    protected:
-    // iLQR 链路的单次完整执行（L7.2 拆分出的单遍实现：配置给定什么就跑
-    // 什么，不含双候选编排）；语义与 optimizeiLQR 文档一致
+    // 执行一次iLQR求解，不进行双候选比较。
+    // 交付和失败语义与optimizeiLQR一致。
     PostProcessorResult optimizeiLQRSinglePass(
         const Path& init_path, const iLQRConfig& ilqr_config) const;
     // iLQR 链路的双候选编排（融化开/关两遍择优）；optimizeiLQR 在其上
     // 叠加短接失败回退，因此需要把本层单独拆出来重复调用
     PostProcessorResult optimizeiLQRDualCandidate(
         const Path& init_path, const iLQRConfig& ilqr_config) const;
-    // 由车辆物理参数派生 MINCO_THETA_S 运动学配置：在传入配置副本上覆盖轴距/最大前轮
-    // 转角/转角速度（直接同源）、加速度上限取 max_accel 与 |max_decel| 的较小
-    // 值（双向约束一致化），返回派生后的完整配置。
+    // 复制MINCO_THETA_S配置，按车辆参数更新轴距和转向限制。
+    // 对称加速度上限取加速与制动能力中较小的幅值。
     static MincoThetaSConfig DeriveKinematicsConfig(
         const VehicleParams& vehicle_params, const MincoThetaSConfig& minco_theta_s_config);
+    // 复制时间域MINCO_XY配置，保留速度和横向加速度限制。
+    // 轴距、转向和分方向加减速硬限来自车辆。
+    // 求解用的对称加速度上限另留10%余量。
+    static MincoXyConfig DeriveKinematicsConfig(
+        const VehicleParams& vehicle_params,
+        const MincoXyConfig& minco_xy_config);
 
     VehicleParams vehicle_params_;
     const VehicleFootprintModel& footprint_model_;
     const ESDFMap& esdf_map_;
 };
-}  // namespace apa_post_processor
+}

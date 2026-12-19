@@ -6,7 +6,6 @@ build/
 build_asan/
 build_debug/
 log/
-milestones/
 quality-audits/
 src/generated/
 altro-main/

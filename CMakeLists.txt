@@ -264,6 +264,50 @@ endif()
 add_executable(apa_profile ${CMAKE_CURRENT_SOURCE_DIR}/tool/profile.cpp)
 target_link_libraries(apa_profile PRIVATE apa_core_lib stc_SQP_core_lib)
 
+# MINCO_XY 蠕行速度 bring-up 敏感性扫描（合成场景 + 真实数据集）
+add_executable(apa_sweep_minco_xy_creep ${CMAKE_CURRENT_SOURCE_DIR}/tool/sweep_minco_xy_creep.cpp)
+target_link_libraries(apa_sweep_minco_xy_creep PRIVATE apa_core_lib stc_SQP_core_lib)
+
+# MINCO_XY 先导实验：修剪后再求解 vs 直接求解（判定四数据集交付门可达性）
+add_executable(apa_pilot_minco_xy_prune ${CMAKE_CURRENT_SOURCE_DIR}/tool/pilot_minco_xy_prune.cpp)
+target_link_libraries(apa_pilot_minco_xy_prune PRIVATE apa_core_lib stc_SQP_core_lib)
+
+# MINCO_XY 修剪阈值标定实验：冗余段收敛几何分布（合成场景扫描）
+add_executable(apa_sweep_minco_xy_melt ${CMAKE_CURRENT_SOURCE_DIR}/tool/sweep_minco_xy_melt.cpp)
+target_link_libraries(apa_sweep_minco_xy_melt PRIVATE apa_core_lib stc_SQP_core_lib)
+
+# MINCO_XY cusp 邻域收敛机制 gating 先导实验（006 段 6-3 交付 8）
+add_executable(apa_pilot_minco_xy_cusp ${CMAKE_CURRENT_SOURCE_DIR}/tool/pilot_minco_xy_cusp.cpp)
+target_link_libraries(apa_pilot_minco_xy_cusp PRIVATE apa_core_lib stc_SQP_core_lib)
+
+# MINCO_XY 四数据集管线诊断面板（交付 5② 管线跑通 + 5④ 比较基线口径）
+add_executable(apa_report_minco_xy_datasets ${CMAKE_CURRENT_SOURCE_DIR}/tool/report_minco_xy_datasets.cpp)
+target_link_libraries(apa_report_minco_xy_datasets PRIVATE apa_core_lib stc_SQP_core_lib)
+
+# MINCO_XY 求解器级纰漏判别实验（E1~E5：与参考实现逐项对照）
+add_executable(apa_exp_minco_xy_solver ${CMAKE_CURRENT_SOURCE_DIR}/tool/exp_minco_xy_solver.cpp)
+target_link_libraries(apa_exp_minco_xy_solver PRIVATE apa_core_lib stc_SQP_core_lib)
+
+# 独立场景回放工具，按需构建，保持单元测试与性能基准入口不变
+add_executable(apa_scenario_export EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tool/scenario_export.cpp)
+target_link_libraries(apa_scenario_export PRIVATE apa_core_lib stc_SQP_core_lib)
+
+# 空间几何独立导出，仅在场景复验时构建。
+add_executable(apa_minco_xy_geometry EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tool/minco_xy_geometry.cpp)
+target_link_libraries(apa_minco_xy_geometry PRIVATE apa_core_lib stc_SQP_core_lib)
+
+# 固定拓扑几何实验与生产入口隔离，按需链接。
+add_executable(apa_minco_xy_joint EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tool/minco_xy_joint.cpp)
+target_link_libraries(apa_minco_xy_joint PRIVATE apa_core_lib stc_SQP_core_lib)
+
+# 时序输出单独复验，不注册为生产算法或常规测试。
+add_executable(apa_minco_xy_timing EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tool/minco_xy_timing.cpp)
+target_link_libraries(apa_minco_xy_timing PRIVATE apa_core_lib stc_SQP_core_lib)
+
+# 静态环境独立实验，复用生产可调用的规划入口与已链接对象。
+add_executable(apa_minco_xy_topology EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tool/minco_xy_topology.cpp)
+target_link_libraries(apa_minco_xy_topology PRIVATE apa_core_lib stc_SQP_core_lib)
+
 # ==========================================
 # 6. Ninja 动态并发池优化 (Ninja Pool Hack)
 # ==========================================

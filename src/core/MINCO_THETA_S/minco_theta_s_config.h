@@ -142,8 +142,8 @@ struct MincoThetaSConfig : public Config {
     double solver_weight_velocity = 1000.0;
     // 纵向加速度约束 C_a 惩罚权重
     double solver_weight_acceleration = 1000.0;
-    // 最大转角约束 C_δ 惩罚权重：C_δ 为光滑 hinge 形态，
-    // 10.0 配合 solver_weight_gear_cusp_theta=200 与 weight_safe=600
+    // 最大转角约束 C_δ 惩罚权重：C_δ 为光滑 hinge 形态，10.0 配合
+    // solver_weight_gear_cusp_theta=200 与 weight_safe=600（定标取值）
     // 使四数据集行驶 κ ≤ 1.012 倍物理上限、段数压缩、长度全面更短
     double solver_weight_steer_angle = 10.0;
     // 方向盘打角速度约束 C_δ̇ 惩罚权重
