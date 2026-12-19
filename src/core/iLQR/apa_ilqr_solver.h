@@ -64,15 +64,25 @@ struct ApaILQROuterRecord {
     double max_amplitude_violation{0.0};
     // 打靶缺陷 ‖d‖∞
     double defect_norm_inf{0.0};
-    // 虚拟控制 ‖w‖∞（开关关闭时为 0）
+    // 虚拟控制与物理缺陷共享同一残差，交付时必须为零。
     double virtual_control_norm_inf{0.0};
     // 内层求解状态
     MsIlqrStatus inner_status{MsIlqrStatus::MAX_ITERATIONS};
     // 内层迭代数
     int inner_iterations{0};
 };
-// 阶段一求解报告
+// 两个阶段共用的求解报告。
 struct ApaILQRReport {
+    // 传入初值的最大单步动力学偏差。
+    double initial_physical_gap{0.0};
+    // 首次求解时全部缺陷的二范数。
+    double initial_gap_norm{0.0};
+    // 成功回推中调用三维局部问题的次数。
+    std::int64_t joint_qps{0};
+    // 实际使用剩余缺陷自由度的次数。
+    std::int64_t retained_qps{0};
+    // 从固定初态按实际控制连续重放的最大状态偏差。
+    double replay_error{0.0};
     // 求解状态
     ApaILQRStatus status{ApaILQRStatus::MAX_OUTER_ITERATIONS};
     // 逐轮诊断历史
@@ -101,7 +111,7 @@ struct ApaILQRReport {
     double max_amplitude_violation{0.0};
     // 打靶缺陷 ‖d‖∞
     double defect_norm_inf{0.0};
-    // 虚拟控制 ‖w‖∞（开关关闭时为 0）
+    // 虚拟控制与物理缺陷共享同一残差，交付时必须为零。
     double virtual_control_norm_inf{0.0};
     // 终态基础代价
     double final_cost{0.0};
@@ -134,10 +144,7 @@ struct ApaILQRStageTwoResult {
     // 门控达标
     bool gating_ok{false};
 };
-// 内层实例类型在构造时按 config.inner.use_virtual_control 运行时选择
-// （编排层虚调用调度，不进入浮点密集函数，默认关闭实例机器码与基线一致）
-// APA-iLQR 求解编排入口：阶段一全局软化 + 阶段二门控精化，δ 投影防 tanδ
-// 奇异区，内层溢出冷重启一次再判死
+// 两阶段均使用同一打靶框架，联合模式要求物理缺陷完全闭合。
 class ApaILQRSolver {
    public:
     // 构造时注入动力学/代价求值层与配置，构造内层求解器与外层 AL 状态机
@@ -159,12 +166,13 @@ class ApaILQRSolver {
         const iLQRCostMultiplierState* dual_seed = nullptr);
     // 求解配置（只读）
     const iLQRConfig& config() const { return config_; }
-    // 内层 MS-iLQR 求解器（只读引用，供诊断消费；实例类型随配置开关）
+    // 候选求解复用相同动力学和只读地图约束，生命周期由调用方管理。
+    const BicycleDynamics& dynamics() const { return *dynamics_; }
+    // 正式求解器只暴露物理模型结果。
     const MsIlqrSolverInterface& innerSolver() const { return *inner_solver_; }
 
    protected:
-    // 内层实例工厂：按 config.inner.use_virtual_control 重建对应实例
-    // （构造与溢出冷重启共用同一入口，保证实例类型与配置一致）
+    // 溢出重试同样必须使用原模型。
     void resetInnerSolver();
     // 内层韧性封装：溢出后冷重启重试一次（陈旧 QP 活动集僵局），仍失败才判死
     MsIlqrResult solveInnerResilient(
@@ -172,7 +180,7 @@ class ApaILQRSolver {
         iLQRCostMultiplierState* multipliers, const iLQRCostInput& cost_input,
         const iLQRAlignedVec<iLQRState>& warm_states,
         const iLQRAlignedVec<iLQRControl>& warm_controls,
-        iLQRAlignedVec<iLQRState>* virtual_controls, double mu_round,
+        double mu_round,
         ApaILQRReport* report);
     // merit 地板挂钩：取终端/幅值两组 AL 罚权重的较大者
     static double MeritAlHook(double mu_terminal, double mu_amplitude) {
@@ -212,7 +220,6 @@ class ApaILQRSolver {
                       iLQRCostMultiplierState* multipliers,
                       const iLQRAlignedVec<iLQRState>& warm_start_states,
                       const iLQRAlignedVec<iLQRControl>& warm_start_controls,
-                      iLQRAlignedVec<iLQRState>* warm_virtual_controls,
                       int max_rounds, double tracking_weight,
                       const std::vector<bool>* anneal_exempt_mask,
                       const iLQRGatingPlan* gating_plan, ApaILQRReport* report,
@@ -230,7 +237,7 @@ class ApaILQRSolver {
     const iLQRCostEvaluator* cost_evaluator_;
     // 外层 AL 状态机（跨轮次保持 μ/退火状态）
     AlOuterLoop outer_loop_;
-    // RAII 持有以支持溢出冷重启（接口指针，实例类型随配置开关）
+    // 物理打靶与有界虚拟控制共用求解入口。
     std::unique_ptr<MsIlqrSolverInterface> inner_solver_;
 };
 }  // namespace apa_post_processor

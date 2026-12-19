@@ -55,6 +55,8 @@ struct MsIlqrResult {
     double initial_cost{0.0};
     // 终态基础代价
     double final_cost{0.0};
+    // 当前内层第一步前的实际控制阻尼。
+    double initial_damping{0.0};
     // 初始缺陷范数
     double initial_defect_norm{0.0};
     // 最终缺陷范数
@@ -62,6 +64,10 @@ struct MsIlqrResult {
     // 定义域守卫（L8.3）本次求解拒绝的试探候选数（L8.4 分项归因：
     // 「出界已被拦住」与「出界不再发生」的区分证据）
     std::int64_t domain_guard_rejections{0};
+    // 成功求解的联合子问题数，含回推重试。
+    std::int64_t joint_qps{0};
+    // 全步前馈允许非零残差的联合子问题数。
+    std::int64_t retained_qps{0};
 };
 // 内层求解器编排接口：关闭/开启两个编译期实例化的公共抽象。
 // 开关选择发生在编排层（纯调度、无浮点核心），虚调用不会改变任何
@@ -83,7 +89,7 @@ class MsIlqrSolverInterface {
     virtual const iLQRAlignedVec<iLQRState>& states() const = 0;
     // 最后一次接受迭代的名义控制序列（N 个）
     virtual const iLQRAlignedVec<iLQRControl>& controls() const = 0;
-    // 最后一次接受迭代的虚拟控制序列（N 个，关闭实例为空）
+    // 剩余虚拟控制序列，未启用或缺陷已闭合时为空。
     virtual const iLQRAlignedVec<iLQRState>& virtualControls() const = 0;
     // 最后一次接受迭代的打靶缺陷序列（N+1 个）
     virtual const iLQRAlignedVec<iLQRState>& defects() const = 0;
@@ -96,10 +102,7 @@ class MsIlqrSolverInterface {
     // merit 罚 µ_m 当前值（审计诊断消费）
     virtual double meritMu() const = 0;
 };
-// MS-iLQR 内层求解器（Gauss-Newton）：缺陷感知回推 + box-QP + 非线性 rollout +
-// L₂ merit 线搜索。UseVirtualControl=true 为 ALTRO 式虚拟控制增广实例；
-// 全部开关分支用编译期 if constexpr，false 实例的机器码与基线逐字符
-// 一致（运行时分支会改变浮点密集函数的编译布局，见接口类注释）
+// 关闭时使用稀疏打靶，开启时各非零缺陷最多增加一个受限自由度。
 template <bool UseVirtualControl>
 class MsIlqrSolverT : public MsIlqrSolverInterface {
    public:
@@ -109,12 +112,7 @@ class MsIlqrSolverT : public MsIlqrSolverInterface {
     // µ_m 与 ρ_reg 跨 solve
     // 调用保持（外层轮次间自然热启动），计数器与历史每次清空
     // 输入契约：states/controls 尺寸必须为 N+1/N，dt 为正有限；
-    // initial_virtual_controls 仅开关开启时消费：非空直接热启动，
-    // 空则反解自初值轨迹（ALTRO 不可行初始化，初始缺陷恒零）
-    // 内层求解调度器：按开关零分支转发到关闭/开启两个独立实现。
-    // 开关分支绝不允许出现在任何浮点密集函数内——真实分支会改变
-    // 该函数的编译布局（栈帧/寄存器分配）与 FMA 收缩模式，导致
-    // 默认关闭路径的输出相对基线 ulp 漂移（多次二分实测证据）
+    // 可选的初始虚拟控制按物理步进叠加，缺省从注入状态反解。
     MsIlqrResult solve(const iLQRReference& reference,
                        const iLQRCostMultiplierState& multipliers,
                        const iLQRCostInput& cost_input,
@@ -126,7 +124,7 @@ class MsIlqrSolverT : public MsIlqrSolverInterface {
     const iLQRAlignedVec<iLQRState>& states() const override { return states_; }
     // 最后一次接受迭代的名义控制序列（N 个）
     const iLQRAlignedVec<iLQRControl>& controls() const override { return controls_; }
-    // 最后一次接受迭代的虚拟控制序列（N 个，关闭实例为空）
+    // 剩余虚拟控制序列，未启用或缺陷已闭合时为空。
     const iLQRAlignedVec<iLQRState>& virtualControls() const override {
         return virtual_controls_;
     }
@@ -165,20 +163,23 @@ class MsIlqrSolverT : public MsIlqrSolverInterface {
                          const iLQRCostInput& cost_input);
     void computeJacobians(const iLQRReference& reference);
     void syncStepDt(const iLQRReference& reference);
-    // 缺陷感知 Riccati 回推：每步 box-QP 求 δũ +
-    // K，钳制行恒为零。任一步失败返回 false。本函数即关闭虚拟控制
-    // 的生产默认实现（与基线逐字符一致）：增广相关分支若混入浮点
-    // 密集函数会改变其编译布局与 FMA 收缩模式，导致输出 ulp 漂移，
-    // 因此开启路径走独立的 backwardPassWithVirtualControl
+    // 普通节点用二维回推，开放的缺陷节点用三维回推。
+    // 返回是否所有盒约束子问题均可解。
     bool backwardPass();
+    // 在当前缺陷方向上加入剩余长度，联合解出前馈和反馈并回代。
+    bool solveJointStep(std::size_t k, const iLQRState& z,
+                        const iLQRStateHessian& q_xx,
+                        const iLQRControlStateHessian& q_ux,
+                        const BoxQpSolver<>::Problem& problem,
+                        iLQRStateHessian& value_hessian,
+                        iLQRState& value_gradient);
     // 线性 rollout（每轮一次）：缓存 EC₁/EC₂ 为成员，此后 EC(α) 闭式求值
     void linearRollout();
     // 预期代价变化闭式模型 EC(α) = α·EC₁ + ½α²·EC₂
     double expectedChange(double alpha) const {
         return alpha * ec1_ + 0.5 * alpha * alpha * ec2_;
     }
-    // 收敛出口的可行性守卫：打靶缺陷 ‖d‖∞ 是否已降到容差内——
-    // CONVERGED_COST/CONVERGED_GRADIENT 两个出口仅在守卫通过时允许触发
+    // 两个收敛出口共用可行性检查，联合模式要求缺陷清零。
     bool convergenceAllowed() const;
     // 非线性 rollout（仅线搜索内逐候选 α 调用）：控制闭环更新 +
     // 候选代价求值；merit_reject_threshold 为 Armijo 接受阈值
@@ -189,20 +190,16 @@ class MsIlqrSolverT : public MsIlqrSolverInterface {
                             const iLQRCostInput& cost_input,
                             double merit_reject_threshold);
     // merit 线搜索：α 自 1 起回溯，接受判据
-    // M' <= M + γ·(EC(α) - α·µ_m‖d‖)；接受时经输出参数带回 α 与候选代价
+    // 负预测采用Armijo阈值，正预测必须有实际下降。
     bool lineSearch(const iLQRReference& reference,
                     const iLQRCostMultiplierState& multipliers,
                     const iLQRCostInput& cost_input, double merit_prev,
                     double* accepted_alpha, double* accepted_cost);
-    // B1 旧增益复用：用上一迭代 k/K 与旧 EC 试跑 α=1（与 lineSearch 的
-    // α=1 分支判据形式同构、量值近似——ρ_reg 已被上轮 decreaseReg 缩小、
-    // EC 是陈旧量、被钳制控制的 K 行可能不再对应当前活动集），接受返回
-    // true（调用方随后 acceptCandidate(1.0)），拒绝返回 false（候选丢弃、
-    // 调用方回退全 BP，与关闭逐位一致）
+    // 联合模式只复用闭合后的策略，避免在不同缺陷方向间套用反馈。
     bool tryReuseGains(const iLQRReference& reference,
                        const iLQRCostMultiplierState& multipliers,
                        const iLQRCostInput& cost_input);
-    // 接受候选轨迹：名义状态/控制/缺陷/代价整体替换（缺陷按 1-α 缩放，
+    // 接受候选时同步更新状态、控制、物理缺陷与代价。
     // 候选代价求值结果直接移入名义缓存，避免每轮重复全轨迹求值）
     void acceptCandidate(double alpha);
     // ρ_reg 增大（false=超上限）/ 接受后缩小
@@ -241,9 +238,9 @@ class MsIlqrSolverT : public MsIlqrSolverInterface {
     iLQRAlignedVec<iLQRState> states_;
     // 名义控制序列（N 个）
     iLQRAlignedVec<iLQRControl> controls_;
-    // 名义虚拟控制序列（N 个，开关关闭时为空）
+    // 物理缺陷的反号视图，闭合后为空。
     iLQRAlignedVec<iLQRState> virtual_controls_;
-    // 候选虚拟控制序列（线搜索试探用）
+    // 试探时的虚拟控制，接受后直接更新物理缺陷。
     iLQRAlignedVec<iLQRState> cand_virtual_controls_;
     // 打靶缺陷序列（N+1 个）
     iLQRAlignedVec<iLQRState> defects_;
@@ -267,12 +264,34 @@ class MsIlqrSolverT : public MsIlqrSolverInterface {
     iLQRAlignedVec<iLQRControl> feedforward_;
     // Riccati 回推产出：状态反馈增益 K（N 个）
     iLQRAlignedVec<iLQRControlStateHessian> gain_K_;
-    // Riccati 回推产出：虚拟控制前馈修正（N 个，开关关闭时为空）
-    iLQRAlignedVec<iLQRState> virtual_feedforward_;
-    // Riccati 回推产出：虚拟控制状态反馈增益 K_w（N 个）
-    iLQRAlignedVec<iLQRStateHessian> virtual_gain_;
-    // 线性 rollout 产出：虚拟控制摄动序列 dw（N 个）
-    iLQRAlignedVec<iLQRState> dw_lin_;
+    // 缺陷单位方向、允许的全步残差和局部标量策略。
+    struct DefectPolicy {
+        // 虚拟控制仅沿已有缺陷的反方向施加。
+        iLQRState axis{iLQRState::Zero()};
+        // 原缺陷长度。
+        double length{0.0};
+        // 全步可保留长度的上界。
+        double cap{0.0};
+        // 以全步剩余长度为变量的前馈。
+        double feedforward{0.0};
+        // 已有状态扰动对剩余长度的影响。
+        iLQRState feedback{iLQRState::Zero()};
+        // 斜率随步长缩放，确保零步复现和全步收缩。
+        double retained(double alpha, const iLQRState& dx) const {
+            return std::clamp(alpha * feedforward + feedback.dot(dx),
+                              0.0, alpha * cap);
+        }
+    };
+    // 只在联合分支分配。
+    iLQRAlignedVec<DefectPolicy> defect_policy_;
+    // 候选范数平方关于步长的一次项和二次项系数。
+    double gap_linear_{0.0};
+    // 二次项系数。
+    double gap_quadratic_{0.0};
+    // 当前内层求解的三维子问题计数。
+    std::int64_t joint_qps_{0};
+    // 选择正剩余长度的次数。
+    std::int64_t retained_qps_{0};
     // 回推中间量：代价对状态的梯度 Q_x（N 个）
     iLQRAlignedVec<iLQRState> q_x_;
     // 回推中间量：代价对控制的梯度 Q_u（N 个）
@@ -299,7 +318,7 @@ class MsIlqrSolverT : public MsIlqrSolverInterface {
     double dv1_{0.0};
     // ΔV 二阶系数（二次展开的 Hessian 项）
     double dv2_{0.0};
-    // 最大 ‖Q_u‖∞（控制梯度收敛判据的驱动量）
+    // 名义点单位步长投影梯度的最大绝对值
     double max_qu_norm_{0.0};
     // 全轨迹总代价（增广后）
     double total_cost_{0.0};
@@ -335,8 +354,8 @@ class MsIlqrSolverT : public MsIlqrSolverInterface {
     // 逐轮诊断历史（仅接受迭代）
     std::vector<MsIlqrIterationRecord> history_;
 };
-// 生产默认实例：虚拟控制关闭（与基线机器码逐字符一致）
+// 默认稀疏多重打靶。
 using MsIlqrSolver = MsIlqrSolverT<false>;
-// ALTRO 式虚拟控制增广实例（实验/对照用）
+// 有界虚拟控制与逐点打靶联合求解。
 using MsIlqrSolverVirtualControl = MsIlqrSolverT<true>;
 }  // namespace apa_post_processor

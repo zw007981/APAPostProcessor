@@ -142,8 +142,24 @@ class iLQRCostEvaluatorTest : public ::testing::Test {
     iLQRReference reference_;
 };
 
-// 测试构造期配置校验：负权重、非有限权重、非正幅值边界
-// 均必须抛 std::invalid_argument。因为非法配置会静默污染全部下游求解。
+// 负转角越过末点物理边界时，回推必须收到正确的梯度与曲率。
+TEST_F(iLQRCostEvaluatorTest, TerminalAmplitudeSuppliesCurvature) {
+    const iLQRConfig config;
+    const iLQRCostEvaluator evaluator(config, nullptr);
+    auto states = MakeStates();
+    states.back().setZero();
+    states.back()(ILQR_IDX_DELTA) = -config.cost_delta_max - 0.05;
+    auto multipliers = iLQRCostMultiplierState::MakeZero(kNumSteps);
+    multipliers.amplitude_mu.setConstant(10.0);
+    const auto result = EvaluateAll(evaluator, reference_, states, MakeControls(),
+                                    multipliers, 0.0);
+    const auto& terminal = result.stages.back();
+    EXPECT_NEAR(terminal.cost_amplitude, 0.0125, 1e-12);
+    EXPECT_NEAR(terminal.lx(ILQR_IDX_DELTA), -0.5, 1e-12);
+    EXPECT_DOUBLE_EQ(terminal.lxx(ILQR_IDX_DELTA, ILQR_IDX_DELTA), 10.0);
+}
+
+// 拒绝负权重、非有限权重与非正幅值边界。
 TEST_F(iLQRCostEvaluatorTest, ConstructorThrowsOnInvalidConfig) {
     iLQRConfig config;
     config.cost_weight_jerk = -1.0;
@@ -159,7 +175,7 @@ TEST_F(iLQRCostEvaluatorTest, ConstructorThrowsOnInvalidConfig) {
     EXPECT_THROW(iLQRCostEvaluator(config, nullptr), std::invalid_argument);
 }
 
-// 测试求值入参维度校验：状态数≠N+1、控制数≠N、幅值乘子尺寸≠5N、
+// 测试求值入参维度校验：状态数≠N+1、控制数≠N、幅值乘子尺寸≠5(N+1)、
 // 豁免掩码尺寸≠N+1、参考位姿不足两个、dt 非正、退火权重非有限，
 // 均必须抛 std::invalid_argument——维度错配若静默放行会把导数写串位。
 TEST_F(iLQRCostEvaluatorTest, EvaluateThrowsOnDimensionMismatch) {
@@ -724,6 +740,38 @@ TEST_F(iLQRCostEvaluatorTest, EsdfScreenThresholdAboveTotalKeepsFullResult) {
         EXPECT_DOUBLE_EQ(screened.stages[k].totalCost(),
                          full.stages[k].totalCost())
             << "stage " << k;
+    }
+}
+
+// 依次覆盖远离障碍、部分圆活跃和全部回到空旷区的缓存转换。
+TEST_F(iLQRCostEvaluatorTest, ReusedCircleWorkspaceMatchesFullEvaluation) {
+    const GridMap grid(0.1, 180, 180, Position{-9.0, -9.0}, {{0.0, 0.0}});
+    const ESDFMap map(grid);
+    const VehicleParams vehicle(4.3, 1.8, 2.7, 0.6, 0.8);
+    const VehicleFootprintModel footprint(vehicle, 233, 2, 1);
+    const iLQREsdfConstraint obstacle(map, footprint);
+    auto config = MakeZeroWeightConfig();
+    config.esdf_active_circle_skip = true;
+    const iLQRCostEvaluator cached(config, &obstacle);
+    config.esdf_active_circle_skip = false;
+    const iLQRCostEvaluator full(config, &obstacle);
+    const auto controls = MakeControls();
+    const auto multipliers = iLQRCostMultiplierState::MakeZero(kNumSteps);
+    auto states = MakeStates();
+    for (const double x : {4.0, 4.0, 0.0, 0.0, 0.02, 4.0, 4.0}) {
+        for (auto& state : states) {
+            state.setZero();
+            state(ILQR_IDX_X) = x;
+        }
+        const auto expected = EvaluateAll(full, reference_, states, controls,
+                                          multipliers, 0.0);
+        const auto actual = EvaluateAll(cached, reference_, states, controls,
+                                        multipliers, 0.0);
+        EXPECT_EQ(actual.total_cost, expected.total_cost);
+        for (std::size_t i = 0; i <= kNumSteps; ++i) {
+            ExpectBitwiseEqual(actual.stages[i].lx, expected.stages[i].lx);
+            ExpectBitwiseEqual(actual.stages[i].lxx, expected.stages[i].lxx);
+        }
     }
 }
 

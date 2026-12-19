@@ -51,6 +51,25 @@ void AppendArc(Path* path, double radius, double phi_to) {
     }
 }
 
+// 同圆弧反向走时车身航向变化反号，物理前轮角不变。
+TEST(iLQRReferenceBuilderTest, ForwardAndReverseSharePhysicalSteering) {
+    const iLQRReferenceBuilder builder(iLQRConfig{}, MakeVehicleParams());
+    for (const int sign : {-1, 1}) {
+        Path path;
+        for (int i = 0; i <= 200; ++i) {
+            const double theta = sign * i * 0.0005;
+            path.addPoint({10.0 * std::sin(theta),
+                           10.0 * (1.0 - std::cos(theta)), theta});
+        }
+        path.finalize();
+        const auto reference = builder.build(path);
+        for (const auto& state : reference.initial_states) {
+            EXPECT_GT(sign * state(ILQR_IDX_V), 0.0);
+            EXPECT_NEAR(state(ILQR_IDX_DELTA), std::atan(0.3), 1e-7);
+        }
+    }
+}
+
 // 测试等弧长重采样的间距均匀性与端点保持。
 // 因为原始点列严格按 0.05 m 排布且总长按 0.05 m 整除，所以重采样结果必须
 // 与原点列逐点重合；总长不整除时按全长归一，间距 = L / round(L / 0.05)，
@@ -124,6 +143,32 @@ TEST(iLQRReferenceBuilderTest, ShiftPathProducesCuspsAndManeuverMetadata) {
     EXPECT_NEAR(reference.initial_states[33](ILQR_IDX_V), -0.5, 1e-9);
     EXPECT_NEAR(reference.initial_states[34](ILQR_IDX_V), 0.5, 1e-9);
     EXPECT_NEAR(reference.initial_states[44](ILQR_IDX_V), 0.5, 1e-9);
+    for (const auto index : reference.cusp_indices) {
+        EXPECT_DOUBLE_EQ(reference.initial_states[index](ILQR_IDX_A), 0.0);
+        EXPECT_DOUBLE_EQ(reference.initial_states[index](ILQR_IDX_OMEGA), 0.0);
+    }
+}
+
+// 直线换倒挡圆弧时，换挡前后的转角差不应外推到整个倒车段。
+TEST(iLQRReferenceBuilderTest, CuspDoesNotExtrapolateSteeringJump) {
+    Path path;
+    path.addPoint({0, 0, 0});
+    AppendXLine(&path, 0, 1, 0);
+    // 点距大于方向识别所需的0.01米纵向投影。
+    for (int i = 1; i <= 40; ++i) {
+        const double theta = -i * 0.0025;
+        path.addPoint({1.0 + 10.0 * std::sin(theta),
+                       10.0 * (1.0 - std::cos(theta)), theta});
+    }
+    path.finalize();
+    const auto reference =
+        iLQRReferenceBuilder(iLQRConfig{}, MakeVehicleParams()).build(path);
+    ASSERT_EQ(reference.cusp_indices.size(), 1U);
+    const auto& cusp = reference.initial_states[reference.cusp_indices[0]];
+    EXPECT_LT(cusp(ILQR_IDX_V), 0.0);
+    EXPECT_NEAR(cusp(ILQR_IDX_DELTA), std::atan(0.3), 1e-6);
+    EXPECT_DOUBLE_EQ(cusp(ILQR_IDX_A), 0.0);
+    EXPECT_DOUBLE_EQ(cusp(ILQR_IDX_OMEGA), 0.0);
 }
 
 // 测试匀速直线路径的差分初值与解析值一致。

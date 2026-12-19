@@ -487,6 +487,12 @@ void LoadiLQRConfigOverrides(const nlohmann::json& details, iLQRConfig* config) 
                            &config->inner_domain_guard_margin);
     LoadJsonFieldIfPresent(inner, "use_virtual_control",
                            &config->inner_use_virtual_control);
+    LoadJsonFieldIfPresent(inner, "virtual_control_weight",
+                           &config->inner_virtual_control_weight);
+    LoadJsonFieldIfPresent(inner, "virtual_control_retention",
+                           &config->inner_virtual_control_retention);
+    LoadJsonFieldIfPresent(inner, "defect_damping_scale",
+                           &config->inner_defect_damping_scale);
     LoadJsonFieldIfPresent(inner, "gain_reuse_consecutive_limit",
                            &config->inner_gain_reuse_consecutive_limit);
     LoadJsonFieldIfPresent(inner, "gain_reuse_reject_limit",
@@ -547,6 +553,8 @@ void LoadiLQRConfigOverrides(const nlohmann::json& details, iLQRConfig* config) 
     // 转角速率等上限由reference和inner节提供。
     // 此节不映射嵌套的cleanup和validation配置。
     const auto& post_stage = JsonSectionOrEmpty(details, "post_stage");
+    LoadJsonFieldIfPresent(post_stage, "adaptive_clock",
+                           &config->post_adaptive_clock);
     LoadJsonFieldIfPresent(post_stage, "epsilon_v",
                            &config->post_epsilon_v);
     LoadJsonFieldIfPresent(post_stage, "v_dwell", &config->post_v_dwell);
@@ -590,9 +598,34 @@ void LoadiLQRConfigOverrides(const nlohmann::json& details, iLQRConfig* config) 
                            &config->rs_timing_csv);
     LoadJsonFieldIfPresent(rs_shortcut, "rs_timing_tag",
                            &config->rs_timing_tag);
-    // 融化开/关双候选择优（顶层字段，默认 false = 关闭）
+    // 关闭时保持主求解配置，精修仅使用自己的预算和跟踪参数。
     LoadJsonFieldIfPresent(details, "dual_candidate_select",
                            &config->dual_candidate_select);
+    const auto& refinement = JsonSectionOrEmpty(details, "refinement");
+    LoadJsonFieldIfPresent(refinement, "window_seconds",
+                           &config->refinement.window_seconds);
+    LoadJsonFieldIfPresent(refinement, "weight_position",
+                           &config->refinement.weight_position);
+    LoadJsonFieldIfPresent(refinement, "weight_heading",
+                           &config->refinement.weight_heading);
+    LoadJsonFieldIfPresent(refinement, "jerk_scale",
+                           &config->refinement.jerk_scale);
+    LoadJsonFieldIfPresent(refinement, "steer_accel_scale",
+                           &config->refinement.steer_accel_scale);
+    LoadJsonFieldIfPresent(refinement, "margin_cells",
+                           &config->refinement.margin_cells);
+    LoadJsonFieldIfPresent(refinement, "safety_scale",
+                           &config->refinement.safety_scale);
+    LoadJsonFieldIfPresent(refinement, "comfort_scale",
+                           &config->refinement.comfort_scale);
+    LoadJsonFieldIfPresent(refinement, "terminal_mu",
+                           &config->refinement.terminal_mu);
+    LoadJsonFieldIfPresent(refinement, "constraint_mu",
+                           &config->refinement.constraint_mu);
+    LoadJsonFieldIfPresent(refinement, "max_outer_iterations",
+                           &config->refinement.max_outer_iterations);
+    LoadJsonFieldIfPresent(refinement, "max_inner_iterations",
+                           &config->refinement.max_inner_iterations);
     // 幅值边界由权威来源同步进全部消费方（JSON 层单一来源的最终兑现）
     config->synchronizeAmplitudeBounds();
 }
@@ -1059,46 +1092,19 @@ PostProcessorResult PostProcessor::optimizeiLQR(
 
 PostProcessorResult PostProcessor::optimizeiLQRDualCandidate(
     const Path& init_path, const iLQRConfig& ilqr_config) const {
-    // 默认单遍（现状语义）；启用双候选后同一输入跑两遍完整链路择优
-    if (!ilqr_config.dual_candidate_select) {
-        return optimizeiLQRSinglePass(init_path, ilqr_config);
+    // 成功路径在原网格释放前完成同级精修，单次计时覆盖全部工作。
+    auto first = this->optimizeiLQRSinglePass(init_path, ilqr_config);
+    if (!ilqr_config.dual_candidate_select || first.success) {
+        return first;
     }
-    // 两个候选的输入、短接配置和车辆限制相同。
-    // 只在此处计算一次RS短接，下发时关闭单遍内部的短接。
-    // 车辆限值钳制是幂等的，可在单遍内再次执行。
-    Path shared_input = init_path;
-    iLQRConfig shared_config = ilqr_config;
-    if (ilqr_config.rs_cap_ratio > 0.0) {
-        // 短接使用与后续求解相同的前轮转角上限。
-        shared_config.clampToVehicleParams(vehicle_params_);
-        Path shortcut = ShortcutShiftPoints(
-            init_path, esdf_map_, footprint_model_, vehicle_params_.wheelbase,
-            shared_config.reference_delta_max, shared_config);
-        LOG_FMT_INFO(
-            "iLQR RS shortcut: maneuvers {} -> {}, length {:.3f} -> {:.3f}",
-            init_path.numManeuvers(), shortcut.numManeuvers(),
-            init_path.length(), shortcut.length());
-        shared_input = std::move(shortcut);
-        shared_config.rs_cap_ratio = 0.0;
-    }
-    // 第一组沿用原配置进行融化。
-    // 第二组将退火率设为接近1，作为关闭融化的对照。
-    PostProcessorResult melt = optimizeiLQRSinglePass(shared_input, shared_config);
-    iLQRConfig control_config = shared_config;
-    control_config.outer_anneal_gamma = 0.999;
-    PostProcessorResult control =
-        optimizeiLQRSinglePass(shared_input, control_config);
-    const bool pick_control = PreferControlCandidate(melt, control);
-    LOG_FMT_INFO(
-        "iLQR dual candidate: melt(success={}, maneuvers={}, length={:.3f}) "
-        "vs control(success={}, maneuvers={}, length={:.3f}) -> pick {}",
-        melt.success, melt.final_maneuvers, melt.final_length, control.success,
-        control.final_maneuvers, control.final_length,
-        pick_control ? "control" : "melt");
-    // 耗时如实合并：返回结果是双遍编排的产物
-    PostProcessorResult& chosen = pick_control ? control : melt;
-    chosen.total_time_ms = melt.total_time_ms + control.total_time_ms;
-    return chosen;
+    // 首遍没有可交付解，无法热启动。保留旧慢退火救援，不再嵌套精修。
+    auto rescue = ilqr_config;
+    rescue.dual_candidate_select = false;
+    rescue.outer_anneal_gamma = 0.999;
+    auto second = this->optimizeiLQRSinglePass(init_path, rescue);
+    second.total_time_ms += first.total_time_ms;
+    LOG_FMT_INFO("iLQR refinement: cold rescue success={}", second.success);
+    return second;
 }
 
 PostProcessorResult PostProcessor::optimizeiLQRSinglePass(

@@ -73,6 +73,7 @@ TEST(iLQRConfigTest, DefaultsMatchDesignParameterTable) {
     EXPECT_DOUBLE_EQ(config.post_kappa_pad, 1.2);
     EXPECT_DOUBLE_EQ(config.post_seam_speed_tol, 0.02);
     EXPECT_DOUBLE_EQ(config.post_amplitude_check_tol, 0.05);
+    EXPECT_TRUE(config.post_adaptive_clock);
     EXPECT_DOUBLE_EQ(config.post_control_overshoot_tol, 0.3);
 }
 
@@ -160,6 +161,9 @@ TEST(iLQRConfigTest, LoadFromJsonOverridesAllFields) {
                 "armijo_gamma": 0.2, "backtrack_beta": 0.4, "max_backtracks": 40,
                 "merit_mu0": 50.0, "merit_mu_max": 1e3,
                 "domain_guard_margin": 3.0, "merit_mu_al_ratio": 1e-3,
+                "use_virtual_control": true,
+                "virtual_control_retention": 0.35, "virtual_control_weight": 200,
+                "defect_damping_scale": 3.0,
                 "convergence_defect_tol": 2e-3
             },
             "outer": {
@@ -183,7 +187,7 @@ TEST(iLQRConfigTest, LoadFromJsonOverridesAllFields) {
             "epsilon_v": 0.03, "v_dwell": 0.08, "shift_delay": 0.5,
             "kappa_pad": 1.5, "seam_speed_tol": 0.03, "dwell_omega_tol": 0.2,
             "amplitude_check_tol": 0.08, "amplitude_check_rel_tol": 0.03,
-            "control_overshoot_tol": 0.4,
+            "control_overshoot_tol": 0.4, "adaptive_clock": false,
             "stage_two_min_tracking_weight": 0.01
         },
         "dual_candidate_select": true
@@ -201,6 +205,10 @@ TEST(iLQRConfigTest, LoadFromJsonOverridesAllFields) {
     EXPECT_DOUBLE_EQ(config.gating_mu_initial, 20.0);
     EXPECT_DOUBLE_EQ(config.gating_mu_max, 1e5);
     EXPECT_DOUBLE_EQ(config.gating_tol, 0.05);
+    EXPECT_TRUE(config.inner_use_virtual_control);
+    EXPECT_DOUBLE_EQ(config.inner_virtual_control_retention, 0.35);
+    EXPECT_DOUBLE_EQ(config.inner_defect_damping_scale, 3.0);
+    EXPECT_DOUBLE_EQ(config.inner_virtual_control_weight, 200.0);
     EXPECT_DOUBLE_EQ(config.inner_jerk_max, 2.5);
     EXPECT_DOUBLE_EQ(config.inner_steer_accel_max, 1.3);
     EXPECT_EQ(config.inner_max_iterations, 30);
@@ -249,6 +257,7 @@ TEST(iLQRConfigTest, LoadFromJsonOverridesAllFields) {
     EXPECT_DOUBLE_EQ(config.post_dwell_omega_tol, 0.2);
     EXPECT_DOUBLE_EQ(config.post_amplitude_check_tol, 0.08);
     EXPECT_DOUBLE_EQ(config.post_amplitude_check_rel_tol, 0.03);
+    EXPECT_FALSE(config.post_adaptive_clock);
     EXPECT_DOUBLE_EQ(config.post_control_overshoot_tol, 0.4);
     EXPECT_DOUBLE_EQ(config.post_stage_two_min_tracking_weight, 0.01);
     EXPECT_TRUE(config.dual_candidate_select);

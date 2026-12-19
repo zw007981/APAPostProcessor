@@ -163,9 +163,7 @@ class PostProcessor {
     // 回退到原始路径时报告失败并清空交付，message记录原因。
     PostProcessorResult optimizeiLQR(
         const Path& init_path, const iLQRConfig& ilqr_config = iLQRConfig{}) const;
-    // 双候选择优规则（L7.2）：成功优先 → maneuver 数少优先 → 长度短
-    // 优先；完全持平保持融化候选（现状语义）。返回 true = 应选对照
-    // （关融化）候选。static 以便独立单测
+    // 保留旧比较接口供外部调用。新精修还会复核时长、控制与间隙。
     static bool PreferControlCandidate(const PostProcessorResult& melt,
                                        const PostProcessorResult& control);
 
@@ -196,12 +194,10 @@ class PostProcessor {
                                        int retry_idx);
 
    protected:
-    // 执行一次iLQR求解，不进行双候选比较。
-    // 交付和失败语义与optimizeiLQR一致。
+    // 一次主求解及可选的同网格热启动精修。
     PostProcessorResult optimizeiLQRSinglePass(
         const Path& init_path, const iLQRConfig& ilqr_config) const;
-    // iLQR 链路的双候选编排（融化开/关两遍择优）；optimizeiLQR 在其上
-    // 叠加短接失败回退，因此需要把本层单独拆出来重复调用
+    // 首遍失败且启用了精修时，使用旧退火率尝试冷启动救援。
     PostProcessorResult optimizeiLQRDualCandidate(
         const Path& init_path, const iLQRConfig& ilqr_config) const;
     // 复制MINCO_THETA_S配置，按车辆参数更新轴距和转向限制。

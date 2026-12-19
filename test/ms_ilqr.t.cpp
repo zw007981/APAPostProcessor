@@ -118,9 +118,19 @@ class MsIlqrVcTestAccess : public MsIlqrSolverVirtualControl {
     using MsIlqrSolverVirtualControl::backwardPass;
     using MsIlqrSolverVirtualControl::computeJacobians;
     using MsIlqrSolverVirtualControl::computeVirtualControls;
+    using MsIlqrSolverVirtualControl::cost_eval_;
     using MsIlqrSolverVirtualControl::evaluateNominal;
     using MsIlqrSolverVirtualControl::feedforward_;
     using MsIlqrSolverVirtualControl::gain_K_;
+    using MsIlqrSolverVirtualControl::linearRollout;
+    using MsIlqrSolverVirtualControl::expectedChange;
+    using MsIlqrSolverVirtualControl::nonlinearRollout;
+    using MsIlqrSolverVirtualControl::dx_lin_;
+    using MsIlqrSolverVirtualControl::cand_states_;
+    using MsIlqrSolverVirtualControl::cand_defect_norm_;
+    using MsIlqrSolverVirtualControl::acceptCandidate;
+    using MsIlqrSolverVirtualControl::jac_B_;
+    using MsIlqrSolverVirtualControl::defect_norm_;
     using MsIlqrSolverVirtualControl::prepareWorkspace;
     using MsIlqrSolverVirtualControl::setNominalTrajectory;
     using MsIlqrSolverVirtualControl::setShootingLookup;
@@ -456,6 +466,198 @@ TEST(MsIlqrTest, SingleDefectNodeBackward) {
                      1e-9);
 }
 
+// 跨角度分支只产生小缺陷，零步长仍精确复现同一数值分支。
+TEST(MsIlqrTest, ShootingHeadingUsesNearestBranch) {
+    const BicycleDynamics dynamics(kWheelbase);
+    const iLQRConfig config;
+    const iLQRCostEvaluator evaluator(config, nullptr);
+    auto problem = MakeArcProblem(
+        2, MakeState(0, 0, 3.14, 0, 0, 0, 0), 0, 0, {1, 2});
+    problem.states[1](ILQR_IDX_THETA) = -3.14;
+    problem.states[2](ILQR_IDX_THETA) = -3.14;
+    const auto multipliers = MakeMultipliers(2);
+    const auto input = MakeCostInput(0);
+    MsIlqrTestAccess solver(config, &dynamics, &evaluator);
+    PrepareNominal(&solver, problem.reference, multipliers, input,
+                   problem.states, problem.controls);
+    EXPECT_NEAR(solver.defects_[1](ILQR_IDX_THETA), WrapAngle(6.28), 1e-12);
+    EXPECT_NEAR(solver.defects_[2](ILQR_IDX_THETA), 0.0, 1e-12);
+    const auto virtual_seed = solver.computeVirtualControls(
+        problem.reference, problem.states, problem.controls);
+    EXPECT_NEAR(virtual_seed[0](ILQR_IDX_THETA), -WrapAngle(6.28), 1e-12);
+    ASSERT_TRUE(solver.backwardPass());
+    solver.nonlinearRollout(0.0, problem.reference, multipliers, input,
+                            std::numeric_limits<double>::infinity());
+    for (std::size_t i = 0; i < solver.states_.size(); ++i) {
+        ExpectMatrixNear(solver.states_[i], solver.cand_states_[i], 1e-12);
+    }
+}
+
+// 在单步模型中隔离自由行索引，逐列检验实际回推结果。
+template <typename TSolver>
+void CheckFeedbackRows() {
+    const BicycleDynamics dynamics(kWheelbase);
+    iLQRConfig config;
+    config.inner_jerk_max = 1.0;
+    const iLQRCostEvaluator evaluator(config, nullptr);
+    const auto problem = MakeArcProblem(1, iLQRState::Zero(), 0.0, 0.0, {1});
+    for (int mask = 0; mask < 4; ++mask) {
+        SCOPED_TRACE(mask);
+        TSolver solver(config, &dynamics, &evaluator);
+        solver.prepareWorkspace(1);
+        solver.setShootingLookup({1});
+        solver.virtual_controls_.assign(1, iLQRState::Zero());
+        solver.setNominalTrajectory(problem.reference, problem.states,
+                                    problem.controls);
+        solver.computeJacobians(problem.reference);
+        solver.cost_eval_.stages.resize(2);
+        auto& stage = solver.cost_eval_.stages.front();
+        // 抵消阻尼，令实际控制块为diag(2,4)。
+        stage.luu.diagonal() << 2.0 - config.inner_reg_initial,
+            4.0 - config.inner_reg_initial;
+        stage.lu << ((mask & 1) ? -4.0 : 0.0), ((mask & 2) ? 8.0 : 0.0);
+        stage.lux.row(0).setLinSpaced(2.0, 5.0);
+        stage.lux.row(1).setLinSpaced(8.0, 14.0);
+        ASSERT_TRUE(solver.backwardPass());
+        const iLQRControl expected((mask & 1) ? 1.0 : 0.0,
+                                    (mask & 2) ? -1.0 : 0.0);
+        ExpectMatrixNear(expected, solver.feedforward_[0], 1e-12);
+        const auto& gain = solver.gain_K_[0];
+        for (int row = 0; row < ILQR_CONTROL_DIM; ++row) {
+            if (mask & (1 << row)) {
+                EXPECT_TRUE(gain.row(row).isZero(0.0));
+            } else {
+                ExpectMatrixNear(-stage.lux.row(row),
+                                 (row == 0 ? 2.0 : 4.0) * gain.row(row),
+                                 1e-12);
+            }
+        }
+        ExpectMatrixNear(stage.lux.transpose() * expected,
+                         solver.value_s_[0], 1e-12);
+    }
+}
+
+TEST(MsIlqrTest, FeedbackUsesOriginalFreeRows) {
+    CheckFeedbackRows<MsIlqrTestAccess>();
+    CheckFeedbackRows<MsIlqrVcTestAccess>();
+}
+
+// 即使线性反馈把饱和控制继续推向盒外，方向和试探点也须可行。
+TEST(MsIlqrTest, ProjectedRolloutPreservesDefectAndBoundaryDerivative) {
+    const BicycleDynamics dynamics(kWheelbase);
+    const iLQRConfig config;
+    const iLQRCostEvaluator evaluator(config, nullptr);
+    auto problem = MakeArcProblem(2, iLQRState::Zero(), 0.0, 0.0, {1, 2});
+    problem.states[1](ILQR_IDX_X) = -1.0;
+    problem.controls[1] = MakeControl(config.inner_jerk_max,
+                                      -config.inner_steer_accel_max);
+    const auto multipliers = MakeMultipliers(2);
+    const auto input = MakeCostInput(1.0);
+    MsIlqrTestAccess solver(config, &dynamics, &evaluator);
+    PrepareNominal(&solver, problem.reference, multipliers, input,
+                   problem.states, problem.controls);
+    for (auto& gain : solver.gain_K_) {
+        gain.setZero();
+    }
+    solver.gain_K_[1].col(ILQR_IDX_X) << 8.0, -7.0;
+    solver.linearRollout();
+    EXPECT_TRUE(solver.du_lin_[1].isZero(0.0));
+    for (const double alpha : {0.0, 0.5, 1.0}) {
+        solver.nonlinearRollout(alpha, problem.reference, multipliers, input,
+                                std::numeric_limits<double>::infinity());
+        ExpectMatrixNear(problem.controls[1], solver.cand_controls_[1], 1e-12);
+        const auto next = dynamics.step(solver.cand_states_[1],
+                                        solver.cand_controls_[1], kDt);
+        ExpectMatrixNear((1.0 - alpha) * solver.defects_[2],
+                         next - solver.cand_states_[2], 1e-12);
+    }
+    // 反向反馈必须仍能离开边界。
+    solver.gain_K_[1].col(ILQR_IDX_X) << -0.3, 0.2;
+    solver.linearRollout();
+    ExpectMatrixNear(MakeControl(-0.3, 0.2), solver.du_lin_[1], 1e-12);
+}
+
+// 用真实动力学和代价重现首个接受步越限，复用增益也走同一前推。
+TEST(MsIlqrTest, AcceptedStepsRespectBothControlLimits) {
+    const BicycleDynamics dynamics(kWheelbase);
+    iLQRConfig config;
+    config.inner_max_iterations = 1;
+    const iLQRCostEvaluator evaluator(config, nullptr);
+    const auto run = [&](std::size_t steps, double dx, double dy, double weight) {
+        SCOPED_TRACE(::testing::Message() << steps << "/" << dx << "/" << dy
+                                          << "/" << weight);
+        auto problem = MakeArcProblem(
+            steps, MakeState(0, 0, 0, 0.5, 0, 0, 0), 0, 0, {steps});
+        for (std::size_t i = 0; i <= steps; ++i) {
+            const double ratio = static_cast<double>(i) / steps;
+            problem.reference.poses[i].x += dx * ratio;
+            problem.reference.poses[i].y += dy * ratio;
+        }
+        const auto multipliers = MakeMultipliers(steps);
+        const auto input = MakeCostInput(weight);
+        MsIlqrTestAccess solver(config, &dynamics, &evaluator);
+        const auto result = solver.solve(problem.reference, multipliers, input,
+                                         problem.states, problem.controls);
+        ASSERT_EQ(result.iterations, 1);
+        EXPECT_LT(result.final_cost, result.initial_cost);
+        const auto check = [&config](const auto& controls) {
+            for (const auto& control : controls) {
+                EXPECT_LE(std::abs(control(ILQR_IDX_JERK)), config.inner_jerk_max);
+                EXPECT_LE(std::abs(control(ILQR_IDX_ETA)),
+                          config.inner_steer_accel_max);
+            }
+        };
+        check(solver.controls());
+        solver.tryReuseGains(problem.reference, multipliers, input);
+        ASSERT_EQ(solver.gain_reuse_attempts_, 1);
+        check(solver.cand_controls_);
+    };
+    // 保留原隔离实验的全部192种组合，拒绝用零接受步掩盖越限。
+    for (const std::size_t steps : {10, 20, 30, 40}) {
+        for (const double dx : {0.0, 0.2, 1.0, 2.0}) {
+            for (const double dy : {0.1, 0.4, 1.0, 2.0}) {
+                for (const double weight : {10.0, 50.0, 100.0}) {
+                    run(steps, dx, dy, weight);
+                }
+            }
+        }
+    }
+}
+
+// 投影梯度在上界只屏蔽向外下降的分量，向内下降仍须保留。
+TEST(MsIlqrTest, ProjectedGradientAtBound) {
+    const BicycleDynamics dynamics(kWheelbase);
+    const iLQRConfig config;
+    const iLQRCostEvaluator evaluator(config, nullptr);
+    auto problem = MakeArcProblem(1, iLQRState::Zero(), 0, 0, {1});
+    problem.controls[0](ILQR_IDX_JERK) = config.inner_jerk_max;
+    MsIlqrTestAccess solver(config, &dynamics, &evaluator);
+    PrepareNominal(&solver, problem.reference, MakeMultipliers(1),
+                   MakeCostInput(0), problem.states, problem.controls);
+    auto& gradient = solver.cost_eval_.stages.front().lu;
+    gradient << -5.0, 0.0;
+    ASSERT_TRUE(solver.backwardPass());
+    EXPECT_DOUBLE_EQ(solver.max_qu_norm_, 0.0);
+    gradient << 0.2, 0.0;
+    ASSERT_TRUE(solver.backwardPass());
+    EXPECT_NEAR(solver.max_qu_norm_, 0.2, 1e-12);
+}
+
+// 控制盒外或非有限的初始点会破坏零步复现。
+TEST(MsIlqrTest, RejectsInvalidWarmControls) {
+    const BicycleDynamics dynamics(kWheelbase);
+    const iLQRConfig config;
+    const iLQRCostEvaluator evaluator(config, nullptr);
+    auto problem = MakeArcProblem(2, iLQRState::Zero(), 0, 0, {2});
+    MsIlqrSolver solver(config, &dynamics, &evaluator);
+    for (const double eta : {-1.01, std::numeric_limits<double>::quiet_NaN()}) {
+        problem.controls[1](ILQR_IDX_ETA) = eta;
+        EXPECT_THROW(solver.solve(problem.reference, MakeMultipliers(2),
+                                  MakeCostInput(0), problem.states,
+                                  problem.controls), std::invalid_argument);
+    }
+}
+
 // 盒激活场景：收紧跃度盒使最优解 bang-bang，被钳制控制对应的反馈增益行
 // 必须恒为零，且 QP 解出的控制恰好贴在盒边界上
 TEST(MsIlqrTest, BoxActivationBangBang) {
@@ -688,10 +890,8 @@ TEST(MsIlqrTest, RegChangeRebuildsAllQps) {
                   static_cast<std::int64_t>(num_steps));
 }
 
-// 部分步长接受：全牛顿步过冲被 Armijo 拒绝后，回溯到 0<α<1 的中间
-// 步长被接受——覆盖线搜索「全步接受」与「耗尽升 ρ」之间的中间态，
-// 也是本次早停筛选改动影响的核心路径（被拒 trial 的判定边界）。
-TEST(MsIlqrTest, PartialStepAcceptance) {
+// 对给定控制上限与合成预算，检查回溯、单调性与最终收敛。
+void CheckPartialStep(double limit, int budget) {
     const BicycleDynamics dynamics(kWheelbase);
     const iLQRCostEvaluator evaluator(iLQRConfig{}, nullptr);
     const std::size_t num_steps = 8;
@@ -704,25 +904,42 @@ TEST(MsIlqrTest, PartialStepAcceptance) {
     }
     iLQRConfig config = MakeConfig();
     config.inner_armijo_gamma = 0.8;
+    config.inner_jerk_max = limit;
+    config.inner_steer_accel_max = limit;
+    config.inner_max_iterations = budget;
     MsIlqrTestAccess solver(config, &dynamics, &evaluator);
     const MsIlqrResult result =
         solver.solve(problem.reference, MakeMultipliers(num_steps),
                      MakeCostInput(1e6), problem.states, problem.controls);
     ASSERT_NE(MsIlqrStatus::REGULARIZATION_OVERFLOW, result.status);
-    ASSERT_NE(MsIlqrStatus::MAX_ITERATIONS, result.status);
+    EXPECT_NE(MsIlqrStatus::MAX_ITERATIONS, result.status);
     ASSERT_GE(solver.history().size(), 2U);
+    double previous = result.initial_cost;
     bool has_partial_step = false;
     for (const auto& record : solver.history()) {
+        EXPECT_LE(record.merit, previous) << record.iteration;
+        previous = record.merit;
         if (record.alpha > 0.0 && record.alpha < 1.0) {
             has_partial_step = true;
         }
     }
     EXPECT_TRUE(has_partial_step)
         << "期望至少一轮以 0<α<1 的部分步长被接受";
-    // 注：不断言逐轮 merit 严格下降——盒约束下期望改进模型 EC(α) 可为
-    // 正，Armijo 判据（≤ M̄ + γ·EC）允许 merit 暂时上升；终态代价下降
-    // 与收敛状态才是本场景的有效判据
     EXPECT_LT(result.final_cost, result.initial_cost);
+    for (const auto& control : solver.controls()) {
+        EXPECT_LE(control.cwiseAbs().maxCoeff(), limit);
+    }
+}
+
+TEST(MsIlqrTest, PartialStepAcceptance) {
+    // 超宽盒隔离回溯机制，维持默认迭代预算。
+    CheckPartialStep(1e6, iLQRConfig{}.inner_max_iterations);
+}
+
+TEST(MsIlqrTest, SaturatedPartialStepsDecreaseMerit) {
+    // 原压力场景权重达百万，限幅后反复切换活动集。
+    // 保留原输入和收敛精度，扩展此压力测试的观测时长。
+    CheckPartialStep(100.0, 2000);
 }
 
 // 输入契约校验：空指针/非法配置/维度不符/打靶节点越界一律抛
@@ -952,6 +1169,114 @@ TEST(MsIlqrTest, DomainGuardRejectsOutOfMapCandidates) {
     }
 }
 
+// 用统一的代价求值器构造两种尺度，只有高曲率问题需要抬升阻尼。
+TEST(MsIlqrTest, InitialDampingOnlyRespondsToDominantStateCurvature) {
+    const BicycleDynamics dynamics(kWheelbase);
+    iLQRConfig config;
+    config.inner_virtual_control_weight = 1000.0;
+    config.inner_defect_damping_scale = 4.0;
+    config.inner_max_iterations = 1;
+    const iLQRCostEvaluator evaluator(config, nullptr);
+    auto problem = MakeArcProblem(3, iLQRState::Zero(), 0, 0, {3});
+    problem.states[1](ILQR_IDX_X) = 0.1;
+    for (const double weight : {20.0, 3000.0}) {
+        MsIlqrVcTestAccess solver(config, &dynamics, &evaluator);
+        const auto result = solver.solve(problem.reference, MakeMultipliers(3),
+                                         MakeCostInput(weight), problem.states,
+                                         problem.controls);
+        const double expected = weight > 1000.0 ? 4.0 * weight * kDt
+                                                : config.inner_reg_initial;
+        EXPECT_DOUBLE_EQ(result.initial_damping, expected);
+        EXPECT_NEAR(result.initial_cost, 1.0 + 0.005 * kDt * weight, 1e-10);
+    }
+}
+
+// 末点保留量s的独立解：最小化0.5(s-1)^2+s^2。
+TEST(MsIlqrTest, VirtualAndShootingUseOnePhysicalGap) {
+    auto config = MakeConfig();
+    config.inner_virtual_control_weight = 20.0;
+    config.inner_virtual_control_retention = 0.5;
+    const BicycleDynamics dynamics(kWheelbase);
+    const iLQRCostEvaluator evaluator(config, nullptr);
+    MsIlqrVcTestAccess solver(config, &dynamics, &evaluator);
+    auto problem = MakeArcProblem(1, iLQRState::Zero(), 0, 0, {});
+    problem.states.back()(ILQR_IDX_X) = 1.0;
+    problem.reference.poses.back().x = 1.0;
+    auto multipliers = MakeMultipliers(1);
+    multipliers.terminal_mu(0) = 1.0;
+    const auto input = MakeCostInput(0);
+    solver.prepareWorkspace(1);
+    solver.setShootingLookup({});
+    solver.virtual_controls_ = solver.computeVirtualControls(
+        problem.reference, problem.states, problem.controls);
+    solver.setNominalTrajectory(problem.reference, problem.states, problem.controls);
+    solver.computeJacobians(problem.reference);
+    solver.jac_B_[0].setZero();
+    solver.evaluateNominal(problem.reference, multipliers, input);
+    EXPECT_DOUBLE_EQ(solver.defect_norm_, 1.0);
+    EXPECT_DOUBLE_EQ(solver.defects().back()(ILQR_IDX_X), -1.0);
+    ASSERT_TRUE(solver.backwardPass());
+    solver.linearRollout();
+    EXPECT_NEAR(solver.value_s_[0](ILQR_IDX_X), -2.0 / 3.0, 1e-9);
+    EXPECT_NEAR(solver.value_S_[0](ILQR_IDX_X, ILQR_IDX_X), 2.0 / 3.0, 1e-9);
+    EXPECT_NEAR(solver.dx_lin_[1](ILQR_IDX_X), -2.0 / 3.0, 1e-9);
+    for (const double alpha : {0.0, 1.0, 0.5}) {
+        const double expected = 1.0 - 2.0 * alpha / 3.0;
+        solver.nonlinearRollout(alpha, problem.reference, multipliers, input,
+                                std::numeric_limits<double>::infinity());
+        EXPECT_NEAR(solver.cand_states_.back()(ILQR_IDX_X), expected, 1e-9);
+        EXPECT_NEAR(solver.cand_defect_norm_, expected, 1e-9);
+        const double model = 0.5 * std::pow(1.0 - expected, 2) +
+                             expected * expected;
+        EXPECT_NEAR(solver.expectedChange(alpha), model - 1.0, 1e-9);
+    }
+    solver.acceptCandidate(0.5);
+    EXPECT_NEAR(solver.defects().back()(ILQR_IDX_X), -2.0 / 3.0, 1e-9);
+}
+
+// 注入轨迹从首轮起使用全量代价。逐节点残差不得另建一套账。
+TEST(MsIlqrTest, UnifiedFirstIterationIncludesObstaclesAndContracts) {
+    auto config = MakeConfig();
+    config.inner_max_iterations = 1;
+    config.inner_virtual_control_retention = 0.25;
+    config.inner_virtual_control_weight = 100.0;
+    const BicycleDynamics dynamics(kWheelbase);
+    const GridMap grid(0.1, 180, 180, Position{-9.0, -9.0}, {{0, 0}});
+    const ESDFMap map(grid);
+    const VehicleParams vehicle{4.9, 1.9, 2.7, 0.48};
+    const VehicleFootprintModel footprint(vehicle, 233, 2, 1);
+    const iLQREsdfConstraint obstacle(map, footprint);
+    const iLQRCostEvaluator evaluator(config, &obstacle);
+    auto problem = MakeArcProblem(6, iLQRState::Zero(), 0.0, 0.0, {6});
+    problem.states[3](ILQR_IDX_Y) = 0.15;
+    const auto multipliers = MakeMultipliers(6);
+    const auto input = MakeCostInput(10.0);
+    const auto initial = evaluator.evaluate(problem.reference, problem.states,
+                                            problem.controls, multipliers, input);
+    ASSERT_GT(initial.stages[3].cost_esdf, 0.0);
+    MsIlqrVcTestAccess solver(config, &dynamics, &evaluator);
+    const auto result = solver.solve(problem.reference, multipliers, input,
+                                     problem.states, problem.controls);
+    double curvature = 0.0;
+    for (std::size_t i = 0; i < 6; ++i) {
+        curvature = std::max(curvature, initial.stages[i].lxx.diagonal().maxCoeff());
+    }
+    ASSERT_GT(curvature, config.inner_virtual_control_weight * kDt);
+    EXPECT_NEAR(result.initial_damping,
+                config.inner_defect_damping_scale * curvature, 1e-8);
+    EXPECT_NEAR(result.initial_cost, initial.total_cost + 0.225, 1e-9);
+    EXPECT_NEAR(result.initial_defect_norm, std::sqrt(2.0) * 0.15, 1e-10);
+    ASSERT_EQ(result.iterations, 1);
+    const double alpha = solver.history().front().alpha;
+    for (std::size_t i = 0; i < 6; ++i) {
+        const iLQRState gap = dynamics.step(solver.states()[i], solver.controls()[i],
+                                       kDt) - solver.states()[i + 1];
+        const double original = i == 2 || i == 3 ? 0.15 : 0.0;
+        EXPECT_LE(gap.norm(), (1.0 - 0.75 * alpha) * original + 1e-12);
+        ExpectMatrixNear(solver.defects()[i + 1], gap, 1e-12);
+    }
+}
+
 // 虚拟控制增广的消元锚点：权重 R→∞ 时 w 被钉死在零、增广问题退化为
 // 原始问题——大权重（1e8）下开启/关闭两种配置的回推产物（S/s/k/K）
 // 必须趋于一致（差异 O(1/R)，容差 1e-4 区分公式错误与退化极限噪声：
@@ -1042,6 +1367,7 @@ TEST(MsIlqrTest, VirtualControlShrinksToZero) {
         solver.solve(problem.reference, multipliers, cost_input,
                      problem.states, problem.controls, &w_init);
     EXPECT_GT(result.iterations, 0);
+    EXPECT_GT(result.initial_defect_norm, 0.0);
     const auto& w_final = solver.virtualControls();
     double w_inf = 0.0;
     for (const auto& w : w_final) {

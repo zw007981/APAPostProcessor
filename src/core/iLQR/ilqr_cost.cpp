@@ -7,9 +7,9 @@ namespace apa_post_processor {
 iLQRCostMultiplierState iLQRCostMultiplierState::MakeZero(std::size_t num_steps) {
     iLQRCostMultiplierState state;
     state.amplitude_lambda = Eigen::VectorXd::Zero(
-        static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * num_steps));
+        static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * (num_steps + 1)));
     state.amplitude_mu = Eigen::VectorXd::Zero(
-        static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * num_steps));
+        static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * (num_steps + 1)));
     state.terminal_lambda.setZero();
     state.terminal_mu.setZero();
     return state;
@@ -33,7 +33,8 @@ iLQRCostEvaluator::iLQRCostEvaluator(const iLQRConfig& config,
                                    const iLQREsdfConstraint* esdf_constraint)
     : config_(config), esdf_constraint_(esdf_constraint) {
     // A1 守卫的杠杆臂：构造时初始化，后续跨求值调用复用
-    if (esdf_constraint != nullptr) {
+    if (esdf_constraint != nullptr && config_.esdf_active_circle_skip) {
+        esdf_skip_mask_.resize(esdf_constraint->numCircles());
         max_lever_arm_ = esdf_constraint->maxCircleLeverArm();
     }
     // 配置错误会静默污染全部下游求解目标，必须在构造期显式拒绝
@@ -70,10 +71,10 @@ iLQRCostEvaluation iLQRCostEvaluator::evaluate(
         throw std::invalid_argument("控制数量必须为 N");
     }
     const auto amplitude_size =
-        static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * num_steps);
+        static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * (num_steps + 1));
     if (multipliers.amplitude_lambda.size() != amplitude_size ||
         multipliers.amplitude_mu.size() != amplitude_size) {
-        throw std::invalid_argument("幅值乘子尺寸必须为 5N");
+        throw std::invalid_argument("幅值乘子尺寸必须为 5(N+1)");
     }
     if (input.anneal_exempt_mask != nullptr &&
         input.anneal_exempt_mask->size() != num_poses) {
@@ -123,39 +124,33 @@ iLQRCostEvaluation iLQRCostEvaluator::evaluate(
     }
     iLQRCostEvaluation result;
     result.stages.resize(num_poses);
-    // 阶段 A：非 ESDF 项（平滑/跟踪/幅值 AL/门控）逐阶段求值
+    // 每阶段只初始化一次，累加顺序固定为运行节点再加末点。
     for (std::size_t k = 0; k < num_steps; ++k) {
-        evaluateRunningStage(k, reference, states, controls, multipliers, input,
-                             &result.stages[k]);
-    }
-    evaluateTerminalStage(reference, states, multipliers,
-                          &result.stages[num_steps]);
-    // 廉价小计按全量求值的固定顺序累加（阶段 0..N-1 后加终端阶段）
-    for (std::size_t k = 0; k <= num_steps; ++k) {
+        this->evaluateRunningStage(k, reference, states, controls, multipliers,
+                                   input, &result.stages[k]);
         result.total_cost += result.stages[k].totalCost();
     }
-    // 线搜索早停：ESDF 代价恒非负 ⟹ 廉价小计是完整代价的下界——
-    // 小计已超阈值时完整代价必然也超，ESDF 求值整段跳过
+    this->evaluateTerminalStage(reference, states, multipliers,
+                                &result.stages[num_steps]);
+    result.total_cost += result.stages[num_steps].totalCost();
+    // 避障罚非负，廉价小计已超阈值时可以跳过整条轨迹的查询。
     if (result.total_cost > input.screen_cost_threshold) {
         result.esdf_screened_out = true;
         return result;
     }
-    // 阶段 B：ESDF 项按阶段顺序补入（每阶段「先廉价后 ESDF」的累加
-    // 顺序与全量求值路径一致，接受路径的数值逐位不变）
-    for (std::size_t k = 0; k < num_steps; ++k) {
-        if (esdf_constraint_ != nullptr && esdf_constraint_->isSampled(k)) {
-            accumulateEsdfStage(k, states[k], input.esdf_scale,
-                                &result.stages[k]);
-        }
+    if (esdf_constraint_ == nullptr) {
+        return result;
     }
-    // 终端阶段恒评估 ESDF（终点避障不抽样）
-    if (esdf_constraint_ != nullptr) {
-        accumulateEsdfStage(num_steps, states[num_steps], input.esdf_scale,
-                            &result.stages[num_steps]);
+    if (config_.esdf_active_circle_skip && esdf_last_dist_.size() < num_poses) {
+        esdf_last_dist_.resize(num_poses);
+        esdf_last_pose_.resize(num_poses);
     }
-    // 完整总代价按同一固定顺序重算
     result.total_cost = 0.0;
-    for (std::size_t k = 0; k <= num_steps; ++k) {
+    for (std::size_t k = 0; k < num_poses; ++k) {
+        if (k == num_steps || esdf_constraint_->isSampled(k)) {
+            this->accumulateEsdfStage(k, states[k], input.esdf_scale,
+                                      &result.stages[k]);
+        }
         result.total_cost += result.stages[k].totalCost();
     }
     return result;
@@ -167,8 +162,6 @@ void iLQRCostEvaluator::evaluateRunningStage(
     const iLQRAlignedVec<iLQRControl>& controls,
     const iLQRCostMultiplierState& multipliers, const iLQRCostInput& input,
     iLQRStageCostDerivatives* out) const {
-    // 显式清零：防御调用方复用输出缓冲的场景（当前 evaluate 总是给零值阶段）
-    *out = iLQRStageCostDerivatives{};
     const iLQRState& x = states[k];
     const iLQRControl& u = controls[k];
     const double dt = reference.stepDt(k);
@@ -211,57 +204,36 @@ void iLQRCostEvaluator::evaluateRunningStage(
 void iLQRCostEvaluator::accumulateEsdfStage(
     std::size_t k, const iLQRState& x, double esdf_scale,
     iLQRStageCostDerivatives* out) const {
-    // A1 活跃圆守卫（默认关闭）：缓存已初始化时，对每个圆用
-    // 「上次距离 − 圆心位移上界 ≥ d_off」判定可跳过；跳过圆贡献恒 0，
-    // 与全量求值逐位一致（守卫是严格下界，见 §4.4.1 A1）
-    std::vector<bool> skip_mask;
-    std::vector<double> dists;
-    if (config_.esdf_active_circle_skip &&
-        esdf_constraint_ != nullptr && k < esdf_last_dist_.size()) {
-        const auto& last_pose = esdf_last_pose_[k];
-        const double dp =
-            std::hypot(x(ILQR_IDX_X) - last_pose[0],
-                       x(ILQR_IDX_Y) - last_pose[1]);
-        const double dtheta =
-            std::abs(WrapAngle(x(ILQR_IDX_THETA) - last_pose[2]));
-        // 圆心位移上界：|Δcenter| ≤ |Δp| + 杠杆臂·|Δψ|
-        const double d_center =
-            dp + max_lever_arm_ * dtheta;
-        const double skip_threshold =
+    const bool cache = config_.esdf_active_circle_skip;
+    std::size_t skipped = 0;
+    if (cache && !esdf_last_dist_[k].empty()) {
+        const auto& pose = esdf_last_pose_[k];
+        const double distance = std::hypot(x(ILQR_IDX_X) - pose[0],
+                                           x(ILQR_IDX_Y) - pose[1]);
+        const double angle = std::abs(WrapAngle(x(ILQR_IDX_THETA) - pose[2]));
+        const double displacement = distance + max_lever_arm_ * angle;
+        const double threshold =
             esdf_constraint_->inactiveThreshold() + config_.esdf_skip_margin;
-        skip_mask.assign(esdf_last_dist_[k].size(), false);
-        bool any_skip = false;
-        for (std::size_t i = 0; i < esdf_last_dist_[k].size(); ++i) {
-            if (esdf_last_dist_[k][i] - d_center >= skip_threshold) {
-                skip_mask[i] = true;
-                any_skip = true;
-            }
+        // 直接覆盖上个节点的掩码，不在每次求值时分配临时向量。
+        for (std::size_t i = 0; i < esdf_skip_mask_.size(); ++i) {
+            const bool skip = esdf_last_dist_[k][i] - displacement >= threshold;
+            esdf_skip_mask_[i] = skip;
+            skipped += skip;
         }
-        if (!any_skip) {
-            skip_mask.clear();
+        if (skipped == esdf_skip_mask_.size()) {
+            return;
         }
     }
-    dists.resize(esdf_constraint_ != nullptr
-                     ? esdf_constraint_->numCircles()
-                     : 0,
-                 0.0);
+    // 只有完整查询才成对刷新位姿和距离，部分命中保持原锚点。
+    const bool refresh = cache && skipped == 0;
+    if (refresh) {
+        esdf_last_dist_[k].resize(esdf_constraint_->numCircles());
+        esdf_last_pose_[k] = {x(ILQR_IDX_X), x(ILQR_IDX_Y), x(ILQR_IDX_THETA)};
+    }
     const auto esdf = esdf_constraint_->evaluateWithSkip(
         x(ILQR_IDX_X), x(ILQR_IDX_Y), x(ILQR_IDX_THETA),
-        skip_mask.empty() ? nullptr : &skip_mask, &dists);
-    // 全量查询（无跳过）时更新守卫缓存；部分跳过时距离保留旧值（更保守）
-    if (config_.esdf_active_circle_skip && skip_mask.empty() &&
-        esdf_constraint_ != nullptr) {
-        if (esdf_last_dist_.size() != esdf_last_pose_.size()) {
-            esdf_last_pose_.resize(esdf_last_dist_.size());
-        }
-        if (k >= esdf_last_dist_.size()) {
-            esdf_last_dist_.resize(k + 1);
-            esdf_last_pose_.resize(k + 1);
-        }
-        esdf_last_dist_[k].assign(dists.begin(), dists.end());
-        esdf_last_pose_[k] = {x(ILQR_IDX_X), x(ILQR_IDX_Y),
-                              x(ILQR_IDX_THETA)};
-    }
+        skipped == 0 ? nullptr : &esdf_skip_mask_,
+        refresh ? &esdf_last_dist_[k] : nullptr);
     out->cost_esdf += esdf_scale * esdf.cost;
     out->lx += esdf_scale * esdf.gradient;
     out->lxx += esdf_scale * esdf.hessian;
@@ -271,9 +243,9 @@ void iLQRCostEvaluator::evaluateTerminalStage(
     const iLQRReference& reference, const iLQRAlignedVec<iLQRState>& states,
     const iLQRCostMultiplierState& multipliers,
     iLQRStageCostDerivatives* out) const {
-    // 显式清零：防御调用方复用输出缓冲的场景（当前 evaluate 总是给零值阶段）
-    *out = iLQRStageCostDerivatives{};
     const iLQRState& x = states.back();
+    // 停车目标约束位姿、车速及加速度，末点仍须满足转向限制。
+    this->accumulateAmplitudeConstraints(states.size() - 1, x, multipliers, out);
     const Pose& goal = reference.poses.back();
     // 终点 AL 等式：c=[x−xg, y−yg, wrap(θ−θg), v, a]，λᵀc + ½μc²；
     // 残差对状态的雅可比是常量选择矩阵，GN 形 Hessian 即精确 diag(μ)

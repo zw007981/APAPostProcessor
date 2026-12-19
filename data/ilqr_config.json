@@ -1,34 +1,61 @@
 {
-    "algorithm": "ilqr",
-    "outer_row_num": 2,
-    "esdf": {
-        "active_circle_skip": true
+    "reference": {
+        "sample_dist": 0.06,
+        "dt": 0.1,
+        "shooting_interval": 35
     },
     "solver": {
         "inner": {
-            "cost_change_tol": 1e-06,
+            "cost_change_tol": 0.0001,
             "gradient_tol": 1e-05,
             "merit_mu_max": 1000.0,
             "merit_mu_al_ratio": 0.001,
             "gain_reuse_consecutive_limit": 1,
             "gain_reuse_reject_limit": 8,
+            "max_iterations": 10,
             "use_virtual_control": false
         },
         "outer": {
             "max_outer_iterations": 30,
-            "mu_growth_factor": 3.0,
+            "mu_growth_factor": 5.0,
             "anneal_gamma": 0.3,
             "amplitude_mu_per_element_stage_two": true,
-            "esdf_scale_growth": 1.5,
+            "esdf_scale_growth": 1.0,
             "esdf_scale_max": 50.0
+        },
+        "cost": {
+            "weight_ref_base": 20.0,
+            "weight_theta": 10.0,
+            "weight_jerk": 1.0,
+            "weight_steer_accel": 1.0
         }
     },
     "post_stage": {
         "stage_two_min_tracking_weight": 0.015,
-        "skip_stage_two_when_weight_exhausted": true
+        "skip_stage_two_when_weight_exhausted": true,
+        "adaptive_clock": true
     },
-    "dual_candidate_select": false,
     "rs_shortcut": {
-        "cap_ratio": 0.9
+        "cap_ratio": 0.84
+    },
+    "algorithm": "ilqr",
+    "outer_row_num": 2,
+    "dual_candidate_select": false,
+    "refinement": {
+        "window_seconds": 3.6,
+        "weight_position": 1.5,
+        "weight_heading": 1.0,
+        "jerk_scale": 4.0,
+        "steer_accel_scale": 10.0,
+        "margin_cells": 1.0,
+        "safety_scale": 20.0,
+        "comfort_scale": 2.0,
+        "terminal_mu": 5000.0,
+        "constraint_mu": 10000.0,
+        "max_outer_iterations": 2,
+        "max_inner_iterations": 8
+    },
+    "esdf": {
+        "active_circle_skip": true
     }
 }

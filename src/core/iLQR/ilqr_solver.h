@@ -45,7 +45,7 @@ class iLQRSolver {
               const VehicleFootprintModel& footprint_model,
               const ESDFMap& esdf_map);
 
-    // 单遍完整链路，不含双候选择优与 RS 短接回退（那两层由 PostProcessor 调度）
+    // 含同网格额外精修，冷启动救援与短接失败回退由上层调度。
     iLQRSolverResult optimizeSinglePass(const Path& init_path,
                                        const iLQRConfig& config) const;
 

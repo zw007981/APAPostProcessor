@@ -67,7 +67,7 @@ iLQRAlignedVec<iLQRState> MakeZeroDefects(std::size_t num_poses) {
 // 归一化聚合字段同步填充（门控只消费环比语义，任一自洽尺度均可）
 AlConstraintSnapshot MakeTerminalOnlySnapshot(double c_x) {
     AlConstraintSnapshot snapshot;
-    snapshot.amplitude_g = Eigen::VectorXd::Constant(5, -1.0);
+    snapshot.amplitude_g = Eigen::VectorXd::Constant(10, -1.0);
     snapshot.terminal_c << c_x, 0.0, 0.0, 0.0, 0.0;
     snapshot.max_amplitude_violation = 0.0;
     snapshot.terminal_violation_norm = std::abs(c_x);
@@ -256,7 +256,7 @@ TEST(AlOuterLoopTest, InitialMultipliersUseZeroLambdaAndFirstRoundMu) {
     const auto multipliers = loop.makeInitialMultipliers(num_steps);
     ASSERT_EQ(
         multipliers.amplitude_lambda.size(),
-        static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * num_steps));
+        static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * (num_steps + 1)));
     ASSERT_EQ(multipliers.amplitude_mu.size(),
               multipliers.amplitude_lambda.size());
     EXPECT_DOUBLE_EQ(multipliers.amplitude_lambda.norm(), 0.0);
@@ -301,8 +301,8 @@ TEST(AlOuterLoopTest, MeasureComputesExactResidualsAndAggregates) {
     auto defects = MakeZeroDefects(4);
     defects[2](ILQR_IDX_V) = -0.007;
     const auto snapshot = loop.measure(reference, states, defects);
-    // 幅值 g：尺寸 5N=15，布局 [5k, 5k+5)
-    ASSERT_EQ(snapshot.amplitude_g.size(), 15);
+    // 幅值 g：尺寸 5(N+1)=20，布局 [5k, 5k+5)
+    ASSERT_EQ(snapshot.amplitude_g.size(), 20);
     EXPECT_NEAR(snapshot.amplitude_g(ILQR_AMP_V), 0.31, 1e-12);
     EXPECT_NEAR(snapshot.amplitude_g(5 + ILQR_AMP_A), 0.44, 1e-12);
     EXPECT_NEAR(snapshot.amplitude_g(5 + ILQR_AMP_DELTA_POS), 0.7 - delta_max,
@@ -477,7 +477,7 @@ TEST(AlOuterLoopTest, MultiplierUpdatesFollowAltroRules) {
     AlOuterLoop loop(config);
     auto multipliers = loop.makeInitialMultipliers(1);
     AlConstraintSnapshot snapshot;
-    snapshot.amplitude_g = Eigen::VectorXd::Zero(ILQR_AMPLITUDE_CONSTRAINT_DIM);
+    snapshot.amplitude_g = Eigen::VectorXd::Zero(2 * ILQR_AMPLITUDE_CONSTRAINT_DIM);
     snapshot.amplitude_g(ILQR_AMP_V) = 0.2;
     snapshot.amplitude_g(ILQR_AMP_A) = -0.1;
     snapshot.terminal_c << 0.1, -0.2, 0.05, 0.01, -0.03;
@@ -504,7 +504,7 @@ TEST(AlOuterLoopTest, MultiplierUpdatesFollowAltroRules) {
     multipliers2.amplitude_lambda(ILQR_AMP_A) = 1.0;
     AlConstraintSnapshot snapshot2;
     snapshot2.amplitude_g =
-        Eigen::VectorXd::Constant(2 * ILQR_AMPLITUDE_CONSTRAINT_DIM, -1.0);
+        Eigen::VectorXd::Constant(3 * ILQR_AMPLITUDE_CONSTRAINT_DIM, -1.0);
     snapshot2.amplitude_g(ILQR_AMP_A) = -1e-6;
     snapshot2.terminal_c.setZero();
     snapshot2.violation_norm = 0.5;
@@ -566,7 +566,7 @@ TEST(AlOuterLoopTest, MuGrowthGatesAreIndependentPerGroup) {
     // 首轮：标定（μ_term = 100/0.25 = 400），记录基线违反度
     AlConstraintSnapshot snapshot;
     snapshot.amplitude_g =
-        Eigen::VectorXd::Constant(ILQR_AMPLITUDE_CONSTRAINT_DIM, -1.0);
+        Eigen::VectorXd::Constant(2 * ILQR_AMPLITUDE_CONSTRAINT_DIM, -1.0);
     snapshot.amplitude_g(ILQR_AMP_DELTA_POS) = 0.3;
     snapshot.terminal_c << 0.5, 0.0, 0.0, 0.0, 0.0;
     // 归一化聚合字段（δ 线性形态尺度 = delta_max = 0.55）
@@ -646,7 +646,7 @@ TEST(AlOuterLoopTest, MuGrowthClippedAtMuMax) {
     EXPECT_DOUBLE_EQ(multipliers.terminal_mu(0), 1e6);
 }
 
-// 逐元素幅值罚参数（N1）：启用后 5N 个幅值约束元素各自维护 μ_j——
+// 逐元素幅值罚参数（N1）：启用后 5(N+1)个幅值约束元素各自维护 μ_j——
 // 仅本元素违反未充分下降才提升（逐元素封顶全局 μ_max）；λ 更新按逐
 // 元素 μ_j 累积；muAmplitude 返回全元素最大值（病态条件驱动量）
 TEST(AlOuterLoopTest, PerElementGatingGrowsOnlyViolatingElements) {
@@ -658,7 +658,7 @@ TEST(AlOuterLoopTest, PerElementGatingGrowsOnlyViolatingElements) {
     auto multipliers = loop.makeInitialMultipliers(1);
     AlConstraintSnapshot snapshot;
     snapshot.amplitude_g =
-        Eigen::VectorXd::Constant(ILQR_AMPLITUDE_CONSTRAINT_DIM, -1.0);
+        Eigen::VectorXd::Constant(2 * ILQR_AMPLITUDE_CONSTRAINT_DIM, -1.0);
     snapshot.amplitude_g(ILQR_AMP_V) = 0.5;
     snapshot.amplitude_g(ILQR_AMP_DELTA_POS) = 0.3;
     snapshot.terminal_c << 0.5, 0.0, 0.0, 0.0, 0.0;
@@ -763,16 +763,30 @@ TEST(AlOuterLoopTest, UpdateRejectsMismatchedMultiplierSizes) {
                  std::invalid_argument);
 }
 
-// 测试初始乘子的幅值罚广播：全部 5N 个分量共用同一初始 μ。触发原因是
-// 乘子按 5 元素周期布局，尺寸或起算值错位会静默改变全部约束的硬化速度。
-// 预期行为：每个分量都等于配置的幅值初始罚权重
+// 末点转角越界只激活末点乘子，静止也不例外。
+TEST(AlOuterLoopTest, TerminalSteerUpdatesMultiplierEvenAtRest) {
+    const iLQRConfig config;
+    AlOuterLoop loop(config);
+    const auto reference = MakeReference({Pose{0, 0, 0}, Pose{0, 0, 0}}, {});
+    iLQRAlignedVec<iLQRState> states(2, iLQRState::Zero());
+    states.back()(ILQR_IDX_DELTA) = config.cost_delta_max + 0.05;
+    const auto snapshot = loop.measure(reference, states, MakeZeroDefects(2));
+    EXPECT_FALSE(loop.checkTermination(snapshot).inequality_ok);
+    auto multipliers = loop.makeInitialMultipliers(1);
+    loop.update(snapshot, 1.0, &multipliers);
+    ASSERT_EQ(multipliers.amplitude_lambda.size(), 10);
+    EXPECT_GT(multipliers.amplitude_lambda(5 + ILQR_AMP_DELTA_POS), 0.0);
+    EXPECT_EQ(multipliers.amplitude_lambda(ILQR_AMP_DELTA_POS), 0.0);
+}
+
+// 逐节点的五个分量须广播同一幅值初始罚权重。
 TEST(AlOuterLoopTest, MakeInitialMultipliersBroadcastsAmplitudeMu) {
     iLQRConfig config;
     config.outer_amplitude_mu_initial = 7.0;
     AlOuterLoop loop(config);
     const auto multipliers = loop.makeInitialMultipliers(3);
     ASSERT_EQ(multipliers.amplitude_mu.size(),
-              3 * ILQR_AMPLITUDE_CONSTRAINT_DIM);
+              4 * ILQR_AMPLITUDE_CONSTRAINT_DIM);
     for (Eigen::Index i = 0; i < multipliers.amplitude_mu.size(); ++i) {
         EXPECT_DOUBLE_EQ(multipliers.amplitude_mu(i), 7.0);
     }

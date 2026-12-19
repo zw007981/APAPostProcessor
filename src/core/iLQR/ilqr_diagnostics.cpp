@@ -11,6 +11,17 @@
 
 namespace apa_post_processor {
 namespace {
+// 同一物理网格记录虚拟控制收缩和累计状态重放。
+void LogDefects(const char* stage, const ApaILQRReport& report) {
+    if (report.initial_physical_gap > 0.0) {
+        LOG_FMT_INFO(
+            "iLQR physical {} initial={:.9e} replay={:.9e} status={} "
+            "joint={} retained={} remaining={:.9e}",
+            stage, report.initial_physical_gap, report.replay_error,
+            static_cast<int>(report.status), report.joint_qps,
+            report.retained_qps, report.virtual_control_norm_inf);
+    }
+}
 
 const char* iLQRPostStageStatusName(iLQRPostStageStatus status) {
     switch (status) {
@@ -129,6 +140,7 @@ void iLQRDiagnostics::LogStageOneReport(
         stage_one.report.max_amplitude_violation,
         stage_one.report.defect_norm_inf, stage_one.report.mu_final);
 
+    LogDefects("first", stage_one.report);
     if (stage_one.report.status == ApaILQRStatus::CONVERGED) {
         LOG_FMT_INFO("iLQR stage one collision intrusion: {:.4f} m",
                      MeasureIntrusion(stage_one.states, footprint_model,
@@ -166,6 +178,7 @@ void iLQRDiagnostics::LogPostStageReport(
     // 阶段二不收敛即丢弃其解，但 μ 轨迹说明「旋钮是否已耗尽」
     if (post.stage_two.has_value()) {
         const auto& report = post.stage_two->report;
+        LogDefects("second", report);
         LOG_FMT_INFO(
             "iLQR stage two diagnostics: status={}, outer={}, "
             "mu_final={:.1f}, mu_amp_final={:.1f}, mu_gating_final={:.1f}, "
@@ -205,6 +218,7 @@ void iLQRDiagnostics::LogFailureDiagnostics(
 
     if (post.stage_two.has_value()) {
         const auto& report = post.stage_two->report;
+        LogDefects("second", report);
         LOG_FMT_WARN(
             "iLQR stage two diagnostics: status={}, outer={}, "
             "term_err={:.4f} m/{:.3f} deg, ineq={:.4f}, "

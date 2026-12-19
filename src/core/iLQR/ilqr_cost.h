@@ -41,7 +41,7 @@ struct iLQRCostMultiplierState {
     static iLQRCostMultiplierState MakeZero(std::size_t num_steps);
     static iLQRCostMultiplierState MakeStageTwoZero(std::size_t num_steps,
                                                    std::size_t num_seams);
-    // 幅值 λ (5N)
+    // 幅值 λ (5(N+1))
     Eigen::VectorXd amplitude_lambda;
     // 幅值 μ
     Eigen::VectorXd amplitude_mu;
@@ -183,6 +183,8 @@ class iLQRCostEvaluator {
     // 恒 0，守卫失败即回退全量，正确性不依赖缓存状态）
     mutable std::vector<std::vector<double>> esdf_last_dist_;
     mutable std::vector<std::array<double, 3>> esdf_last_pose_;
+    // 全轨迹共用外圆掩码，每个节点重新写入。
+    mutable std::vector<bool> esdf_skip_mask_;
     // A1 守卫：最大外圆杠杆臂（圆心到车辆中心的距离上界，m）
     double max_lever_arm_{0.0};
 };

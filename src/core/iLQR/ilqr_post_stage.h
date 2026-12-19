@@ -118,8 +118,7 @@ struct iLQRPostStageDiagnostics {
     std::vector<iLQRSeamReport> seams;
     // 合法性门全量量测（不短路）：碰撞/终点双指标/运动学四残差/状态幅值
     std::vector<iLQRCheckMeasurement> gate_checks;
-    // 质量指标全量量测（记录不否决）：控制盒过冲/接缝与驻留完整性子项/
-    // maneuver 数不增/长度比
+    // 质量指标包括接缝、驻留、机动段数与长度比。
     std::vector<iLQRCheckMeasurement> metric_checks;
 };
 // 后处理输出：成功为最终轨迹（含驻留与时间戳，级别由状态码区分），
@@ -179,6 +178,29 @@ class iLQRPostStage {
                                      double eta_max);
 
    protected:
+    // 同一次规划中所有候选使用同一原始目标和碰撞检查环境。
+    struct DeliveryContext {
+        // 原始输入长度，用于报告质量比值。
+        double input_length;
+        // 原始终点，避免精修引入目标漂移。
+        const TrajectoryPoint& goal;
+        // 交付检查使用的距离场。
+        const ESDFMap& map;
+        // 交付检查使用的车身包络。
+        const VehicleFootprintModel& footprint;
+    };
+    // 完成驻留、时间重建、曲率与全量检查，失败时只返回诊断。
+    std::optional<Trajectory> deliverCandidate(
+        const iLQRAlignedVec<iLQRState>& states,
+        const iLQRAlignedVec<iLQRControl>& controls, double dt,
+        const std::vector<iLQRSeamPlan>& seams, const DeliveryContext& context,
+        iLQRPostStageDiagnostics& diagnostics, bool refinement = false) const;
+    // 在已验收的同级网格上热启动，只有严格改善才替换输出。
+    void tryRefinement(const iLQRReference& reference,
+                       const ApaILQRStageOneResult& first,
+                       const iLQRGatingPlanBuild* gating,
+                       const DeliveryContext& context,
+                       iLQRPostStageResult& result) const;
     // 转向需求量测（构建门控计划）：接缝两侧最后一个 |v|>v_dwell 的
     // 采样点 δ 差；seam_maneuver_index 为接缝左侧 maneuver 下标
     double measureSeamDeltaDelta(const Path& pruned_path,
@@ -213,7 +235,8 @@ class iLQRPostStage {
                         double input_length, const TrajectoryPoint& goal,
                         const ESDFMap& esdf_map,
                         const VehicleFootprintModel& footprint_model,
-                        iLQRPostStageDiagnostics* diagnostics) const;
+                        iLQRPostStageDiagnostics* diagnostics,
+                        bool refinement = false) const;
 
    protected:
     // 配置

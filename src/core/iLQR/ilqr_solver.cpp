@@ -55,7 +55,11 @@ iLQRSolverResult iLQRSolver::optimizeSinglePass(
             }
 
             // 1) 前端参考构建：等弧长重采样 + 初值提取 + 打靶节点布设
-            const iLQRReferenceBuilder reference_builder(config,
+            // 用AL终止容差反算转角规划上限，物理门仍使用原始限值。
+            iLQRConfig planning = config;
+            planning.reference_delta_max /= 1.0 + config.outer_inequality_tol;
+            planning.synchronizeAmplitudeBounds();
+            const iLQRReferenceBuilder reference_builder(planning,
                                                         vehicle_params_);
             iLQRReference reference = reference_builder.build(solver_input);
 
@@ -73,9 +77,9 @@ iLQRSolverResult iLQRSolver::optimizeSinglePass(
                 last_esdf_config_ = config;
             }
             const BicycleDynamics dynamics(vehicle_params_.wheelbase);
-            const iLQRCostEvaluator cost_evaluator(config,
+            const iLQRCostEvaluator cost_evaluator(planning,
                                                   esdf_cache_.get());
-            ApaILQRSolver solver(config, &dynamics, &cost_evaluator);
+            ApaILQRSolver solver(planning, &dynamics, &cost_evaluator);
 
             // 3) 阶段一全局软化求解（任何出口均带最后可用轨迹，anytime 性质）
             ApaILQRStageOneResult stage_one = solver.solveStageOne(reference);
@@ -122,10 +126,21 @@ iLQRSolverResult iLQRSolver::optimizeSinglePass(
                 } else {
                     result.message = "iLQR converged";
                 }
-                // 质量指标全量日志转储（记录不否决）
+                // 明确区分交付时间轴上的硬门和求解窗口诊断。
+                for (const auto& gate : post.diagnostics.gate_checks) {
+                    if (gate.name.rfind("delivery_", 0) == 0 ||
+                        gate.name == "control_amplitude") {
+                        LOG_FMT_INFO("iLQR gate {}={:.10f} limit={:.10f}",
+                                     gate.name, gate.measured, gate.threshold);
+                    }
+                }
                 for (const auto& check : post.diagnostics.metric_checks) {
+                    const bool raw = check.name == "dwell_window_speed" ||
+                                     check.name == "seam_zero_speed" ||
+                                     check.name == "dwell_window_end_omega";
                     LOG_FMT_INFO(
-                        "iLQR post metric: {}={:.4f} (threshold {:.4f}, {})",
+                        "iLQR {} metric: {}={:.4f} (threshold {:.4f}, {})",
+                        raw ? "pre-retiming" : "post",
                         check.name, check.measured, check.threshold,
                         check.passed ? "pass" : "EXCEEDED");
                 }

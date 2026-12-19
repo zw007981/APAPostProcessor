@@ -531,9 +531,11 @@ iLQRReference iLQRReferenceBuilder::build(const Path& path) const {
             config_.reference_v_max);
     }
     for (std::size_t k = 0; k < num_steps; ++k) {
+        // 朝向变化按有符号纵向距离换算，未知方向无可用曲率。
+        const int sign = reference.maneuvers[point_maneuver[k]].sign;
         const double kappa =
-            WrapAngle(reference.poses[k + 1].theta - reference.poses[k].theta) /
-            ds;
+            sign * WrapAngle(reference.poses[k + 1].theta -
+                             reference.poses[k].theta) / ds;
         delta_init[k] =
             ClampSymmetric(std::atan(wheelbase_ * kappa), config_.reference_delta_max);
     }
@@ -555,6 +557,14 @@ iLQRReference iLQRReferenceBuilder::build(const Path& path) const {
     std::vector<double> omega_init;
     central_difference(v_init, config_.reference_a_max, &a_init);
     central_difference(delta_init, config_.reference_omega_max, &omega_init);
+    // 换向两侧的差分不代表出段导数，零控制会将尖峰外推至整段。
+    // 只修正内部打靶初值，保留方向、初末边界与优化自由度。
+    for (const auto index : reference.cusp_indices) {
+        if (index > 0 && index < num_steps) {
+            a_init[index] = 0.0;
+            omega_init[index] = 0.0;
+        }
+    }
     reference.initial_states.reserve(num_steps + 1);
     for (std::size_t k = 0; k <= num_steps; ++k) {
         iLQRState state;

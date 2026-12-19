@@ -2,10 +2,39 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace apa_post_processor {
+namespace {
+// 两种量测分别检验局部初值和从固定初态连续积分的整条轨迹。
+enum class ReplayMode { SINGLE_STEP, FULL_HORIZON };
+
+constexpr double REPLAY_TOLERANCE = 1e-8;
+
+// 不读取打靶缺陷缓存。连续重放时，即使经过打靶节点也不重置状态。
+double PhysicalError(const BicycleDynamics& model, const iLQRReference& reference,
+                     const iLQRState& start, const iLQRAlignedVec<iLQRState>& states,
+                     const iLQRAlignedVec<iLQRControl>& controls, ReplayMode mode) {
+    iLQRState predicted = start;
+    double worst = 0.0;
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        iLQRState diff = predicted - states[i];
+        if (!diff.allFinite()) {
+            return std::numeric_limits<double>::infinity();
+        }
+        diff(ILQR_IDX_THETA) = WrapAngle(diff(ILQR_IDX_THETA));
+        worst = std::max(worst, diff.cwiseAbs().maxCoeff());
+        if (i < controls.size()) {
+            const auto& from = mode == ReplayMode::SINGLE_STEP ? states[i] : predicted;
+            predicted = model.step(from, controls[i], reference.stepDt(i));
+        }
+    }
+    return worst;
+}
+}
+
 bool EscalationStuck(const EscalationState& s) {
     if (!s.inner_stationary) {
         return false;
@@ -29,10 +58,10 @@ ApaILQRSolver::ApaILQRSolver(const iLQRConfig& config,
       dynamics_(dynamics),
       cost_evaluator_(cost_evaluator),
       outer_loop_(config_) {
-    resetInnerSolver();
     if (dynamics_ == nullptr || cost_evaluator_ == nullptr) {
         throw std::invalid_argument("ApaILQRSolver: 动力学与代价求值层必须非空");
     }
+    this->resetInnerSolver();
 }
 
 void ApaILQRSolver::resetInnerSolver() {
@@ -40,15 +69,15 @@ void ApaILQRSolver::resetInnerSolver() {
         inner_solver_ = std::make_unique<MsIlqrSolverVirtualControl>(
             config_, dynamics_, cost_evaluator_);
     } else {
-        inner_solver_ = std::make_unique<MsIlqrSolver>(config_, dynamics_,
-                                                      cost_evaluator_);
+        inner_solver_ = std::make_unique<MsIlqrSolver>(
+            config_, dynamics_, cost_evaluator_);
     }
 }
 
 ApaILQRStageOneResult ApaILQRSolver::solveStageOne(
     const iLQRReference& reference) {
     // 冷启动入口：首轮以参考自带的前端初值启动（委托给热启动实现）
-    return solveStageOne(reference, reference.initial_states,
+    return this->solveStageOne(reference, reference.initial_states,
                          reference.initial_controls);
 }
 
@@ -57,41 +86,26 @@ MsIlqrResult ApaILQRSolver::solveInnerResilient(
     iLQRCostMultiplierState* multipliers, const iLQRCostInput& cost_input,
     const iLQRAlignedVec<iLQRState>& warm_states,
     const iLQRAlignedVec<iLQRControl>& warm_controls,
-    iLQRAlignedVec<iLQRState>* virtual_controls, double mu_round,
-    ApaILQRReport* report) {
+    double mu_round, ApaILQRReport* report) {
     const auto raise_merit_floor = [&]() {
         if (config_.inner_merit_mu_al_ratio > 0.0) {
             inner_solver_->raiseMeritMuFloor(
                 config_.inner_merit_mu_al_ratio *
-                MeritAlHook(mu_round, outer->muAmplitude()));
-        }
-    };
-    // 虚拟控制热启动：空数组让内层反解初始化（首轮 rollout 复现热启动
-    // 轨迹、初始缺陷恒零），非空则逐轮续接
-    const iLQRAlignedVec<iLQRState>* w_in =
-        config_.inner_use_virtual_control && virtual_controls != nullptr &&
-                !virtual_controls->empty()
-            ? virtual_controls
-            : nullptr;
-    const auto write_back = [&]() {
-        if (config_.inner_use_virtual_control && virtual_controls != nullptr) {
-            *virtual_controls = inner_solver_->virtualControls();
+                ApaILQRSolver::MeritAlHook(mu_round, outer->muAmplitude()));
         }
     };
     raise_merit_floor();
     MsIlqrResult result = inner_solver_->solve(
-        reference, *multipliers, cost_input, warm_states, warm_controls, w_in);
+        reference, *multipliers, cost_input, warm_states, warm_controls);
     if (result.status != MsIlqrStatus::REGULARIZATION_OVERFLOW) {
-        write_back();
         return result;
     }
-    // 冷重启兜底：溢出部分源于陈旧 QP 活动集热启动与衰减到地板的
-    resetInnerSolver();
+    // 清除旧活动集和阻尼，仍只重试物理求解。
+    this->resetInnerSolver();
     ++report->inner_restarts;
     raise_merit_floor();
     result = inner_solver_->solve(reference, *multipliers, cost_input,
-                                  warm_states, warm_controls, w_in);
-    write_back();
+                                  warm_states, warm_controls);
     return result;
 }
 
@@ -100,8 +114,8 @@ void ApaILQRSolver::runOuterLoop(
     iLQRCostMultiplierState* multipliers,
     const iLQRAlignedVec<iLQRState>& warm_start_states,
     const iLQRAlignedVec<iLQRControl>& warm_start_controls,
-    iLQRAlignedVec<iLQRState>* warm_virtual_controls, int max_rounds,
-    double tracking_weight, const std::vector<bool>* anneal_exempt_mask,
+    int max_rounds, double tracking_weight,
+    const std::vector<bool>* anneal_exempt_mask,
     const iLQRGatingPlan* gating_plan, ApaILQRReport* report,
     double* out_max_sign_violation, double* out_max_dwell_violation,
     double* out_max_seam_speed, bool* out_gating_ok) {
@@ -133,21 +147,24 @@ void ApaILQRSolver::runOuterLoop(
         cost_input.gating_plan = gating_plan;
         cost_input.esdf_scale = outer->esdfScale();
         const double mu_round = outer->mu();
-        MsIlqrResult inner_result = solveInnerResilient(
+        if (round == 0 && config_.inner_use_virtual_control) {
+            report->initial_physical_gap = PhysicalError(
+                *dynamics_, reference, warm_states.front(), warm_states,
+                warm_controls, ReplayMode::SINGLE_STEP);
+        }
+        MsIlqrResult inner_result = this->solveInnerResilient(
             reference, outer, multipliers, cost_input, warm_states,
-            warm_controls, warm_virtual_controls, mu_round, report);
+            warm_controls, mu_round, report);
+        if (round == 0) {
+            report->initial_gap_norm = inner_result.initial_defect_norm;
+        }
+        report->joint_qps += inner_result.joint_qps;
+        report->retained_qps += inner_result.retained_qps;
         report->total_inner_iterations += inner_result.iterations;
         report->domain_guard_rejections += inner_result.domain_guard_rejections;
         if (inner_result.status == MsIlqrStatus::REGULARIZATION_OVERFLOW) {
             report->status = ApaILQRStatus::INNER_SOLVER_FAILED;
             break;
-        }
-        // 虚拟控制残余 ‖w‖∞（开关关闭时为 0）：增广问题收敛判据的附加项
-        double w_inf = 0.0;
-        if (config_.inner_use_virtual_control) {
-            for (const auto& w : inner_solver_->virtualControls()) {
-                w_inf = std::max(w_inf, w.cwiseAbs().maxCoeff());
-            }
         }
         const auto snapshot = outer->measure(
             reference, inner_solver_->states(), inner_solver_->defects());
@@ -155,7 +172,7 @@ void ApaILQRSolver::runOuterLoop(
         GatingSnapshot gating_snapshot;
         if (has_gating) {
             gating_snapshot =
-                measureGating(*gating_plan, inner_solver_->states());
+                this->measureGating(*gating_plan, inner_solver_->states());
         }
         const double base_cost =
             cost_evaluator_
@@ -175,7 +192,10 @@ void ApaILQRSolver::runOuterLoop(
         record.terminal_heading_error_deg = snapshot.terminal_heading_error_deg;
         record.max_amplitude_violation = snapshot.max_amplitude_violation;
         record.defect_norm_inf = snapshot.defect_norm_inf;
-        record.virtual_control_norm_inf = w_inf;
+        if (config_.inner_use_virtual_control) {
+            record.virtual_control_norm_inf = snapshot.defect_norm_inf;
+            report->virtual_control_norm_inf = record.virtual_control_norm_inf;
+        }
         record.inner_status = inner_result.status;
         record.inner_iterations = inner_result.iterations;
         const auto check = outer->checkTermination(snapshot);
@@ -190,7 +210,6 @@ void ApaILQRSolver::runOuterLoop(
             snapshot.terminal_heading_error_deg;
         report->max_amplitude_violation = snapshot.max_amplitude_violation;
         report->defect_norm_inf = snapshot.defect_norm_inf;
-        report->virtual_control_norm_inf = w_inf;
         report->final_cost = base_cost;
         report->terminal_ok = check.terminal_ok;
         report->inequality_ok = check.inequality_ok;
@@ -209,11 +228,17 @@ void ApaILQRSolver::runOuterLoop(
         if (out_gating_ok != nullptr) {
             *out_gating_ok = gating_ok;
         }
-        // 增广路径不设额外收敛判据：内层 w 稳态随对偶残差缩放、
-        // 不要求趋零（软代价权重 1/R 决定扰动量级）；外层原始三组
-        // 判据承担可行性验收，内层溢出已由上方分支拦截
-        const bool virtual_ok = true;
-        if (check.converged() && gating_ok && virtual_ok) {
+        // 从原初态独立重放，防止局部缺陷沿时间累积。
+        if (config_.inner_use_virtual_control) {
+            report->replay_error = PhysicalError(
+                *dynamics_, reference, warm_start_states.front(),
+                inner_solver_->states(), inner_solver_->controls(),
+                ReplayMode::FULL_HORIZON);
+            report->defect_ok =
+                check.defect_ok && inner_solver_->virtualControls().empty() &&
+                report->replay_error <= REPLAY_TOLERANCE;
+        }
+        if (check.converged() && gating_ok && report->defect_ok) {
             report->status = ApaILQRStatus::CONVERGED;
             report->history.push_back(std::move(record));
             break;
@@ -229,7 +254,7 @@ void ApaILQRSolver::runOuterLoop(
         // 阶段二专属：门控乘子更新
         bool gating_wanted = false;
         if (has_gating) {
-            updateGating(gating_snapshot, multipliers, &gating_mu,
+            this->updateGating(gating_snapshot, multipliers, &gating_mu,
                          &prev_gating_violation, &gating_wanted);
         }
         // 阶段二提前退出（仅目标逐轮冻结的外层：阶段一含退火，不动点
@@ -263,6 +288,9 @@ void ApaILQRSolver::runOuterLoop(
                 std::max(state(ILQR_IDX_DELTA), -config_.cost_delta_max),
                 config_.cost_delta_max);
         }
+        if (config_.inner_use_virtual_control) {
+            warm_states.front() = warm_start_states.front();
+        }
         warm_controls = inner_solver_->controls();
     }
     report->mu_initial_calibrated = outer->calibratedMu();
@@ -294,16 +322,11 @@ ApaILQRStageOneResult ApaILQRSolver::solveStageOne(
     outer_loop_.reset();
     auto multipliers = outer_loop_.makeInitialMultipliers(num_steps);
     const auto exempt_mask = outer_loop_.makeAnnealExemptMask(reference);
-    iLQRAlignedVec<iLQRState> warm_virtual;
-    runOuterLoop(reference, &outer_loop_, &multipliers, warm_start_states,
-                 warm_start_controls, &warm_virtual,
-                 config_.outer_max_outer_iterations,
-                 /*tracking_weight=*/0.0, &exempt_mask,
-                 /*gating_plan=*/nullptr, &result.report,
-                 /*out_max_sign_violation=*/nullptr,
-                 /*out_max_dwell_violation=*/nullptr,
-                 /*out_max_seam_speed=*/nullptr,
-                 /*out_gating_ok=*/nullptr);
+    // 阶段一仅传入退火掩码，门控计划和四个门控诊断均不参与。
+    this->runOuterLoop(reference, &outer_loop_, &multipliers, warm_start_states,
+                       warm_start_controls, config_.outer_max_outer_iterations,
+                       0.0, &exempt_mask, nullptr, &result.report, nullptr,
+                       nullptr, nullptr, nullptr);
     result.states = inner_solver_->states();
     result.controls = inner_solver_->controls();
     result.final_multipliers = multipliers;
@@ -373,7 +396,7 @@ ApaILQRStageTwoResult ApaILQRSolver::solveStageTwo(
             multipliers.terminal_mu = dual_seed->terminal_mu;
         }
         const auto amplitude_size =
-            static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * num_steps);
+            static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * (num_steps + 1));
         if (dual_seed->amplitude_lambda.size() == amplitude_size &&
             dual_seed->amplitude_mu.size() == amplitude_size) {
             multipliers.amplitude_lambda = dual_seed->amplitude_lambda;
@@ -384,13 +407,11 @@ ApaILQRStageTwoResult ApaILQRSolver::solveStageTwo(
     multipliers.gating_seam_mu.setConstant(config_.gating_mu_initial);
     multipliers.gating_dwell_mu.setConstant(config_.gating_mu_initial);
     ApaILQRStageTwoResult result;
-    iLQRAlignedVec<iLQRState> warm_virtual;
-    runOuterLoop(reference, &outer, &multipliers, warm_states, warm_controls,
-                 &warm_virtual, config_.stage_two_max_outer_iterations,
-                 tracking_weight,
-                 /*anneal_exempt_mask=*/nullptr, &gating_plan, &result.report,
-                 &result.max_sign_violation, &result.max_dwell_violation,
-                 &result.max_seam_speed, &result.gating_ok);
+    this->runOuterLoop(reference, &outer, &multipliers, warm_states, warm_controls,
+                       config_.stage_two_max_outer_iterations, tracking_weight,
+                       nullptr, &gating_plan, &result.report,
+                       &result.max_sign_violation, &result.max_dwell_violation,
+                       &result.max_seam_speed, &result.gating_ok);
     result.states = inner_solver_->states();
     result.controls = inner_solver_->controls();
     return result;

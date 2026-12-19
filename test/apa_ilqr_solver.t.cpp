@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -316,6 +317,82 @@ TEST(ApaILQRSolverTest, TerminalStateConvergesWithFreeFinalSteer) {
                 1.5 * PI / 180.0);
 }
 
+// 从固定初态逐点开环重放，不能在打靶节点偷偷重置到候选状态。
+template <typename TResult>
+void CheckPhysicalReplay(const TResult& result, const BicycleDynamics& model,
+                         const iLQRReference& reference, const iLQRState& start) {
+    ASSERT_EQ(result.report.status, ApaILQRStatus::CONVERGED);
+    ASSERT_EQ(result.controls.size() + 1, result.states.size());
+    ASSERT_EQ(result.states.size(), reference.poses.size());
+    EXPECT_DOUBLE_EQ(result.report.virtual_control_norm_inf, 0.0);
+    iLQRState replay = start;
+    double worst = 0.0;
+    for (std::size_t i = 0; i < result.states.size(); ++i) {
+        ASSERT_TRUE(replay.allFinite());
+        worst = std::max(worst, (replay - result.states[i]).cwiseAbs().maxCoeff());
+        if (i < result.controls.size()) {
+            replay = model.step(replay, result.controls[i], reference.stepDt(i));
+        }
+    }
+    EXPECT_LE(worst, 1e-8);
+}
+
+// 只给参考几何，清空速度链和控制，强制处理动力学不可行初值。
+TEST(ApaILQRSolverTest, VirtualSeedLeavesBothStagesPhysicallyReplayable) {
+    auto reference = BuildReference(BuildXPolyline({0.0, 3.0}));
+    for (auto& x : reference.initial_states) {
+        x.tail<4>().setZero();
+    }
+    auto config = MakeSyntheticConfig();
+    config.inner_use_virtual_control = true;
+    const BicycleDynamics dynamics(kWheelbase);
+    const iLQRCostEvaluator evaluator(config, nullptr);
+    ApaILQRSolver solver(config, &dynamics, &evaluator);
+    const auto first = solver.solveStageOne(reference);
+    CheckPhysicalReplay(first, dynamics, reference, reference.initial_states.front());
+    EXPECT_NEAR(first.report.initial_physical_gap, 0.05, 1e-10);
+    // 所有位置均作为打靶初值，真实缺陷直接进入首轮，无独立续解。
+    EXPECT_NEAR(first.report.initial_gap_norm, std::sqrt(60.0) * 0.05, 1e-10);
+    EXPECT_GT(first.report.joint_qps, 0);
+    int total = 0;
+    for (const auto& record : first.report.history) {
+        total += record.inner_iterations;
+    }
+    EXPECT_EQ(total, first.report.total_inner_iterations);
+    EXPECT_LE(first.report.replay_error, 1e-8);
+    EXPECT_TRUE(solver.innerSolver().virtualControls().empty());
+    iLQRGatingPlan plan;
+    plan.sign_gate.assign(reference.poses.size(), 1);
+    plan.seam_lookup.assign(reference.poses.size(), -1);
+    plan.dwell_v_cap.assign(reference.poses.size(), 0.0);
+    const auto second = solver.solveStageTwo(reference, plan, first.states,
+                                              first.controls, 1.0);
+    CheckPhysicalReplay(second, dynamics, reference, first.states.front());
+    EXPECT_TRUE(solver.innerSolver().virtualControls().empty());
+}
+
+TEST(ApaILQRSolverTest, VirtualSeedRejectsInvalidPenalty) {
+    auto config = MakeSyntheticConfig();
+    config.inner_use_virtual_control = true;
+    const BicycleDynamics dynamics(kWheelbase);
+    const iLQRCostEvaluator evaluator(config, nullptr);
+    for (const double weight : {-1.0, 0.0, std::numeric_limits<double>::infinity()}) {
+        config.inner_virtual_control_weight = weight;
+        EXPECT_THROW(ApaILQRSolver(config, &dynamics, &evaluator),
+                     std::invalid_argument);
+    }
+    config.inner_virtual_control_weight = 1.0;
+    for (const double ratio : {-0.1, 1.0, std::numeric_limits<double>::quiet_NaN()}) {
+        config.inner_virtual_control_retention = ratio;
+        EXPECT_THROW(ApaILQRSolver(config, &dynamics, &evaluator),
+                     std::invalid_argument);
+    }
+    config.inner_virtual_control_retention = 0.0;
+    config.inner_defect_damping_scale = -1.0;
+    EXPECT_THROW(ApaILQRSolver(config, &dynamics, &evaluator),
+                 std::invalid_argument);
+}
+
 // 阶段一热启动重载（continuation/救援重试的基础设施）：以调用方给定的
 // 状态/控制轨迹启动首轮（而非参考自带的前端初值），已收敛解热启动
 // 重解应当秒收敛且轮数不超过冷启动；尺寸不符必须显式抛出
@@ -434,12 +511,24 @@ TEST(ApaILQRSolverTest, InnerOverflowTriggersColdRestartOnce) {
     EXPECT_TRUE(IsTrajectoryFinite(result));
 }
 
-// 失败路径：终点朝向要求在 6 s 固定视窗内完成 π 掉头（最小转弯半径下
-// 可行弧长预算不足），阶段一必然无法达标。验证在外层迭代上限/内层
-// 正则化预算内正常退出（两种失败状态码均为合法出口：外层耗尽或 AL
-// 罚权重推到内层病态后的快速失败），结构化诊断（哪类判据未达标 +
-// 最终违反度）齐全，不挂死、不返回未初始化数据
+// 单步转角变化至多0.01弧度。即使放松状态限制也无法掉头。
 TEST(ApaILQRSolverTest, InfeasibleTerminalHeadingFailsWithDiagnostics) {
+    Path path;
+    path.addPoint({0, 0, 0});
+    path.addPoint({0.05, 0, 0});
+    path.finalize();
+    auto reference = BuildReference(path);
+    ASSERT_EQ(reference.initial_controls.size(), 1U);
+    reference.poses.back().theta = PI;
+    const auto result = SolveStageOne(reference, nullptr);
+    EXPECT_NE(result.report.status, ApaILQRStatus::CONVERGED);
+    EXPECT_FALSE(result.report.terminal_ok);
+    EXPECT_GT(result.report.terminal_heading_error_deg, 179.0);
+    EXPECT_TRUE(IsTrajectoryFinite(result));
+}
+
+// 六秒掉头时位置与航向可由违反状态幅值换取，检查联合判决。
+TEST(ApaILQRSolverTest, InfeasibleTurnCannotPassAllConstraints) {
     // 直线 x 前进 3 m，但 θ 沿线性插值到 π（几何不可行的合成参考）
     Path path;
     constexpr int kPoints = 61;
@@ -449,10 +538,7 @@ TEST(ApaILQRSolverTest, InfeasibleTerminalHeadingFailsWithDiagnostics) {
     }
     path.finalize();
     const iLQRReference reference = BuildReference(path);
-    // 显式恢复组件独立默认幅值（δ_max=0.55/ω_max=0.5）：本测试锁定
-    // 「几何不可行 → 外层迭代后失败且 head_err 大」的出口语义；统一后的
-    // iLQRConfig 默认（0.4/0.47728）会让内层第 0 轮直接病态失败、
-    // head_err 停留在初始值 0，偏离本测试意图
+    // 保留原合成场景的幅值与热启动条件。
     iLQRConfig config = MakeSyntheticConfig();
     config.cost_delta_max = 0.55;
     config.cost_omega_max = 0.5;
@@ -464,9 +550,17 @@ TEST(ApaILQRSolverTest, InfeasibleTerminalHeadingFailsWithDiagnostics) {
                 result.report.status == ApaILQRStatus::INNER_SOLVER_FAILED)
         << "status=" << static_cast<int>(result.report.status)
         << " head_err_deg=" << result.report.terminal_heading_error_deg;
-    // 结构化诊断：终点判据未达标且最终朝向违反度被如实记录
-    EXPECT_FALSE(result.report.terminal_ok);
-    EXPECT_GT(result.report.terminal_heading_error_deg, 1.5);
+    ASSERT_FALSE(result.report.history.empty());
+    const auto& last = result.report.history.back();
+    EXPECT_FALSE(result.report.terminal_ok && result.report.inequality_ok &&
+                 result.report.defect_ok);
+    EXPECT_EQ(result.report.terminal_ok,
+              last.terminal_position_error <= config.outer_terminal_position_tol &&
+              last.terminal_heading_error_deg <= config.outer_terminal_heading_tol_deg);
+    EXPECT_EQ(result.report.inequality_ok,
+              last.max_amplitude_violation <= config.outer_inequality_tol);
+    EXPECT_EQ(result.report.defect_ok,
+              last.defect_norm_inf <= config.outer_defect_tol);
     EXPECT_EQ(result.report.outer_iterations,
               static_cast<int>(result.report.history.size()));
     // 轨迹完整且全部有限：任何出口都有安全输出
@@ -515,7 +609,9 @@ TEST(ApaILQRSolverTest, RealDatasetStageOneSmoke) {
             init_path, esdf_map, footprint_model, vehicle_params.wheelbase,
             config.reference_delta_max, config);
     }
-    // 参考构建与求解使用数据集自带的车辆参数（轴距进入动力学反解）
+    // 与正式入口相同，短接后为转角AL容差预留空间。
+    config.reference_delta_max /= 1.0 + config.outer_inequality_tol;
+    config.synchronizeAmplitudeBounds();
     const iLQRReference reference =
         iLQRReferenceBuilder(config, vehicle_params)
             .build(solver_input);

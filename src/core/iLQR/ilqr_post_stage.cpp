@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <utility>
+
+#include "ilqr_delivery.h"
 
 namespace apa_post_processor {
 iLQRPostStage::iLQRPostStage(const iLQRConfig& config,
@@ -499,83 +502,51 @@ Trajectory iLQRPostStage::insertDwells(
             iLQRDwellEdit{seam.window_begin, seam.window_end, stretched});
     }
     // 装配阶段：一次遍历完成窗外转化/窗内重定时/时间戳平移
-    return assembleRetimedTrajectory(states, dt, edits);
+    return this->assembleRetimedTrajectory(states, dt, edits);
 }
 
 Trajectory iLQRPostStage::assembleRetimedTrajectory(
     const iLQRAlignedVec<iLQRState>& states, double dt,
     const std::vector<iLQRDwellEdit>& edits) const {
-    // 装配输出轨迹：接缝窗外按状态原样转化（时间戳随前方窗口拉伸量平移），
+    // 确切计算扩容数，转向需求可能远大于换挡延迟。
+    const auto interval_count = [dt](const iLQRDwellEdit& edit) {
+        return static_cast<std::size_t>(std::lround(edit.stretched_duration / dt));
+    };
+    std::size_t output_size = states.size();
+    for (const auto& edit : edits) {
+        const auto original = edit.window_end - edit.window_begin;
+        output_size += std::max(original, interval_count(edit)) - original;
+    }
     std::vector<TrajectoryPoint> points;
-    points.reserve(states.size() +
-                   edits.size() *
-                       (static_cast<std::size_t>(std::ceil(
-                            config_.post_kappa_pad * config_.post_shift_delay / dt)) +
-                        1));
+    points.reserve(output_size);
     std::size_t cursor = 0;
     double time_offset = 0.0;
-    for (std::size_t j = 0; j < edits.size(); ++j) {
-        const auto& edit = edits[j];
-        for (; cursor < edit.window_begin; ++cursor) {
-            points.push_back(
-                stateToPoint(states[cursor], cursor * dt + time_offset));
-        }
-        const double window_duration =
-            static_cast<double>(edit.window_end - edit.window_begin) * dt;
-        const double t_begin = edit.window_begin * dt + time_offset;
-        if (edit.stretched_duration <= 0.0) {
-            // 退化窗口（单点）：原样透传不做时间拉伸；time_offset 在此
-            for (; cursor <= edit.window_end; ++cursor) {
-                points.push_back(
-                    stateToPoint(states[cursor], cursor * dt + time_offset));
-            }
+    for (const auto& edit : edits) {
+        const auto original = edit.window_end - edit.window_begin;
+        const auto intervals = interval_count(edit);
+        if (intervals <= original || original == 0) {
+            // 无需重定时的样本统一由窗外循环透传。
             continue;
         }
-        // 边缘斜坡重定时：ρ(τ) 在 [0,R] 从 1 线性升到 r、平台区恒 r、
-        const double stretched = edit.stretched_duration;
-        const double ramp = std::min(2.0 * dt, 0.5 * window_duration);
-        const double ratio = (window_duration - ramp > 1e-9)
-                                 ? (stretched - ramp) / (window_duration - ramp)
-                                 : stretched / window_duration;
-        // σ 的分段常数：σ(R)=R(1+r)/2；σ(W−R)=σ(R)+r(W−2R)
-        const double sigma_ramp = ramp * (1.0 + ratio) / 2.0;
-        const double sigma_plateau_end =
-            sigma_ramp + ratio * (window_duration - 2.0 * ramp);
-        // 逆映射 τ=σ⁻¹(t)：t∈[0,σ(R)] 解二次（斜坡区），平台区线性，
-        // 末端对称二次；r→1 时退化为 τ=t
-        const auto inverse_map = [&](double t) -> std::pair<double, double> {
-            if (ratio - 1.0 < 1e-9) {
-                return {t, 1.0};
-            }
-            if (t <= sigma_ramp) {
-                // t = τ + (r−1)τ²/(2R) ⇒ τ = R(√(1+2(r−1)t/R)−1)/(r−1)
-                const double tau =
-                    ramp *
-                    (std::sqrt(1.0 + 2.0 * (ratio - 1.0) * t / ramp) - 1.0) /
-                    (ratio - 1.0);
-                return {tau, 1.0 + (ratio - 1.0) * tau / ramp};
-            }
-            if (t <= sigma_plateau_end) {
-                return {ramp + (t - sigma_ramp) / ratio, ratio};
-            }
-            // 末端斜坡：t = σ(W−R) + r·u − (r−1)u²/(2R)，u∈[0,R]，取小根
-            const double s_end = sigma_plateau_end;
-            const double discriminant =
-                ratio * ratio - 2.0 * (ratio - 1.0) * (t - s_end) / ramp;
-            const double u = ramp *
-                             (ratio - std::sqrt(std::max(discriminant, 0.0))) /
-                             (ratio - 1.0);
-            // 末样本的时间戳量化可超出 σ(W) 最多半个采样步，钳制回窗内
-            const double u_clamped = std::min(std::max(u, 0.0), ramp);
-            return {window_duration - ramp + u_clamped,
-                    ratio - (ratio - 1.0) * u_clamped / ramp};
-        };
-        const auto intervals =
-            static_cast<std::size_t>(std::lround(stretched / dt));
-        for (std::size_t i = 0; i <= intervals; ++i) {
-            // 新采样时刻 t → 旧窗口时刻 τ 与局部倍率 ρ(τ)；位姿/朝向/前轮
-            // 转角按原剖面取值，v/ω/a 随局部时间倍率同比缩放
-            const auto [tau, rho] = inverse_map(i * dt);
+        for (; cursor <= edit.window_begin; ++cursor) {
+            points.push_back(
+                this->stateToPoint(states[cursor], cursor * dt + time_offset));
+        }
+        const double window_duration = original * dt;
+        const double extra = (intervals - original) * dt;
+        const double t_begin = edit.window_begin * dt + time_offset;
+        // 对称线性伸缩率在半窗处达到峰值，最小化斜率绝对值。
+        const double slope = 4.0 * extra / (window_duration * window_duration);
+        for (std::size_t i = 1; i < intervals; ++i) {
+            // 末端镜像到首端，有理化二次方程的小根避免相消。
+            const auto remaining = intervals - i;
+            const double edge = std::min(i, remaining) * dt;
+            const double rho = std::sqrt(1.0 + 2.0 * slope * edge);
+            const double offset = 2.0 * edge / (1.0 + rho);
+            const double tau = i <= remaining ? offset : window_duration - offset;
+            // 峰值折点取左右导数的平均值，窗端保留原状态。
+            const double derivative =
+                i == remaining ? 0.0 : (i < remaining ? slope : -slope);
             const double position = tau / dt;
             const auto base =
                 std::min<std::size_t>(static_cast<std::size_t>(position),
@@ -587,17 +558,20 @@ Trajectory iLQRPostStage::assembleRetimedTrajectory(
             sample(ILQR_IDX_THETA) =
                 from(ILQR_IDX_THETA) +
                 WrapAngle(to(ILQR_IDX_THETA) - from(ILQR_IDX_THETA)) * frac;
+            // 新加速度为原速度除以伸缩率后，再对新时间求导。
             sample(ILQR_IDX_V) /= rho;
-            sample(ILQR_IDX_A) /= rho * rho;
+            sample(ILQR_IDX_A) =
+                (sample(ILQR_IDX_A) - sample(ILQR_IDX_V) * derivative) /
+                (rho * rho);
             sample(ILQR_IDX_OMEGA) /= rho;
-            points.push_back(stateToPoint(sample, t_begin + i * dt));
+            points.push_back(this->stateToPoint(sample, t_begin + i * dt));
         }
-        time_offset += stretched - window_duration;
-        cursor = edit.window_end + 1;
+        time_offset += extra;
+        cursor = edit.window_end;
     }
     for (; cursor < states.size(); ++cursor) {
         points.push_back(
-            stateToPoint(states[cursor], cursor * dt + time_offset));
+            this->stateToPoint(states[cursor], cursor * dt + time_offset));
     }
     return Trajectory(std::move(points));
 }
@@ -609,7 +583,8 @@ bool iLQRPostStage::validateOutput(const Trajectory& output,
                                   const TrajectoryPoint& goal,
                                   const ESDFMap& esdf_map,
                                   const VehicleFootprintModel& footprint_model,
-                                  iLQRPostStageDiagnostics* diagnostics) const {
+                                  iLQRPostStageDiagnostics* diagnostics,
+                                  bool refinement) const {
     if (diagnostics == nullptr) {
         throw std::invalid_argument("iLQRPostStage: 诊断输出指针必须非空");
     }
@@ -627,6 +602,14 @@ bool iLQRPostStage::validateOutput(const Trajectory& output,
             iLQRCheckMeasurement{name, measured, threshold, passed});
     };
     // ==================== 合法性门（任一项不过即不可输出，不得放宽）====
+    const auto peaks = MeasureDelivery(output);
+    if (!peaks.valid) {
+        record_gate("delivery_clock", 1.0, 0.0);
+        diagnostics->failed_check = "delivery_clock";
+        diagnostics->measured_value = 1.0;
+        diagnostics->threshold = 0.0;
+        return false;
+    }
     const auto validation =
         output.validate(goal, esdf_map, footprint_model, config_.validation);
     record_gate("collision", validation.max_intrusion_depth,
@@ -646,7 +629,29 @@ bool iLQRPostStage::validateOutput(const Trajectory& output,
                 config_.validation.max_kinematic_velocity_residual);
     record_gate("kinematic_steer", validation.max_kinematic_steer_residual,
                 config_.validation.max_kinematic_steer_residual);
-    // 状态幅值复检（按量分设容差，输出轨迹契约直接消费的量）：
+    // 虚拟控制和额外精修路径核对重定时后的累计航向，比较每个前缀，
+    // 避免连续小误差在终点抵消。时间间隔已由交付测量检查。
+    if (refinement || solver_->config().inner_use_virtual_control) {
+        const auto heading_rate = [this](const TrajectoryPoint& point) {
+            return point.getV() * std::tan(point.getDelta()) /
+                   vehicle_params_.wheelbase;
+        };
+        double error = 0.0;
+        double maximum = 0.0;
+        double rate = heading_rate(output.front());
+        for (std::size_t i = 1; i < output.size(); ++i) {
+            const auto& prev = output[i - 1];
+            const auto& next = output[i];
+            const double next_rate = heading_rate(next);
+            error += WrapAngle(next.theta - prev.theta) -
+                     0.5 * (next.getT() - prev.getT()) * (rate + next_rate);
+            maximum = std::max(maximum, std::abs(error));
+            rate = next_rate;
+        }
+        record_gate("physical_heading_prefix", maximum * RAD2DEG,
+                    config_.validation.max_terminal_heading_error_deg);
+    }
+    // 先核对内部解，随后独立检查交付时间轴。
     const auto& solver_config = solver_->config();
     double amp_va = 0.0;
     double amp_delta = 0.0;
@@ -656,22 +661,21 @@ bool iLQRPostStage::validateOutput(const Trajectory& output,
             std::max(amp_va, std::abs(x(ILQR_IDX_V)) - solver_config.cost_v_max);
         amp_va =
             std::max(amp_va, std::abs(x(ILQR_IDX_A)) - solver_config.cost_a_max);
-        if (std::abs(x(ILQR_IDX_V)) >= config_.post_v_dwell) {
-            amp_delta =
-                std::max(amp_delta, std::abs(x(ILQR_IDX_DELTA)) /
-                                            solver_config.cost_delta_max -
-                                        1.0);
-        }
+        amp_delta = std::max(
+            amp_delta, std::abs(x(ILQR_IDX_DELTA)) / config_.reference_delta_max - 1.0);
         amp_omega = std::max(
             amp_omega,
             std::abs(x(ILQR_IDX_OMEGA)) / solver_config.cost_omega_max - 1.0);
     }
     record_gate("amplitude", amp_va, config_.post_amplitude_check_tol);
-    record_gate("amplitude_delta", amp_delta, config_.post_amplitude_check_rel_tol);
+    record_gate("amplitude_delta", amp_delta, 0.0);
     record_gate("amplitude_omega", amp_omega, config_.post_amplitude_check_rel_tol);
-    // ==================== 质量指标（全量记录，不作为回退触发条件）====
     double control_violation = 0.0;
     for (const auto& u : controls) {
+        if (!u.allFinite()) {
+            control_violation = std::numeric_limits<double>::infinity();
+            break;
+        }
         control_violation =
             std::max(control_violation,
                      std::abs(u(ILQR_IDX_JERK)) - solver_config.inner_jerk_max);
@@ -679,10 +683,16 @@ bool iLQRPostStage::validateOutput(const Trajectory& output,
             control_violation,
             std::abs(u(ILQR_IDX_ETA)) - solver_config.inner_steer_accel_max);
     }
-    record_metric("control_amplitude", control_violation,
-                  config_.post_control_overshoot_tol,
-                  control_violation <= config_.post_control_overshoot_tol);
-    // 接缝与驻留完整性子项：阶段二收敛解由门控结构保证（接缝等式/
+    // 内部控制、最终轨迹和有限差分均为硬门，低速点不豁免。
+    record_gate("control_amplitude", control_violation, 0.0);
+    record_gate("delivery_clock", peaks.max_dt, config_.validation.max_kinematic_dt);
+    record_gate("delivery_speed", peaks.speed, config_.reference_v_max);
+    record_gate("delivery_accel", peaks.acceleration, config_.reference_a_max);
+    record_gate("delivery_steer", peaks.steer, config_.reference_delta_max);
+    record_gate("delivery_rate", peaks.rate, config_.reference_omega_max);
+    record_gate("delivery_jerk", peaks.jerk, config_.inner_jerk_max);
+    record_gate("delivery_eta", peaks.steer_acceleration, config_.inner_steer_accel_max);
+    // 接缝、驻留及机动段质量指标仅用于诊断。
     double max_seam_speed = 0.0;
     double min_dwell_margin = 0.0;
     double max_window_speed = 0.0;
@@ -751,6 +761,25 @@ void iLQRPostStage::makeFallback(iLQRPostStageResult* result,
     result->trajectory = Trajectory(original_path, vehicle_params_);
 }
 
+// 两级输出与额外精修共用驻留和验收，避免不同时间轴造成误选。
+std::optional<Trajectory> iLQRPostStage::deliverCandidate(
+    const iLQRAlignedVec<iLQRState>& states,
+    const iLQRAlignedVec<iLQRControl>& controls, double dt,
+    const std::vector<iLQRSeamPlan>& seams, const DeliveryContext& context,
+    iLQRPostStageDiagnostics& diagnostics, bool refinement) const {
+    auto output = this->insertDwells(states, dt, seams, &diagnostics.seams);
+    output = FitDeliveryClock(std::move(output), states, dt, seams, config_,
+                              diagnostics.seams);
+    output.finalizeKappa(vehicle_params_.wheelbase);
+    if (!this->validateOutput(output, states, controls, context.input_length,
+                              context.goal, context.map, context.footprint,
+                              &diagnostics, refinement)) {
+        return std::nullopt;
+    }
+    return output;
+}
+
+// 优先交付门控解，退化时仍允许对通过校验的阶段一解做同级精修。
 iLQRPostStageResult iLQRPostStage::run(
     const Path& original_path, const iLQRReference& stage_one_reference,
     const ApaILQRStageOneResult& stage_one_result, const TrajectoryPoint& goal,
@@ -780,6 +809,8 @@ iLQRPostStageResult iLQRPostStage::run(
                      config_.post_prune_pivot_heading_threshold, original_path);
         return result;
     }
+    const DeliveryContext context{original_path.length(), goal, esdf_map,
+                                  footprint_model};
     // 阶段一降级候选（阶段一解 + 修剪 + 驻留插入）的统一构造与
     // 验证：门控开启时前置调用判断能否跳过阶段二，否则沿用原顺序
     // 在阶段二失败后作为降级回退
@@ -799,18 +830,18 @@ iLQRPostStageResult iLQRPostStage::run(
         const auto seam_indices = collectKeptSeamIndices(runs, maneuvers);
         const auto seam_plans = buildStageOneSeamPlans(
             stage_one_result.states, seam_indices, stage_one_reference.dt);
-        Trajectory output =
-            insertDwells(stage_one_result.states, stage_one_reference.dt,
-                         seam_plans, &result.diagnostics.seams);
-        // 交付曲率统一口径填充（几何 kappa + kappa_kinematic）
-        output.finalizeKappa(vehicle_params_.wheelbase);
-        if (validateOutput(output, stage_one_result.states,
-                           stage_one_result.controls, original_path.length(),
-                           goal, esdf_map, footprint_model,
-                           &result.diagnostics)) {
-            cand.trajectory = std::move(output);
-        }
+        cand.trajectory = this->deliverCandidate(
+            stage_one_result.states, stage_one_result.controls,
+            stage_one_reference.dt, seam_plans, context, result.diagnostics);
         return cand;
+    };
+    // 两个阶段一出口都保留本次降级原因和输出级别。
+    const auto accept_stage_one = [&](Trajectory trajectory) {
+        result.status = iLQRPostStageStatus::SUCCESS_STAGE_ONE_ONLY;
+        result.used_fallback = false;
+        result.trajectory = std::move(trajectory);
+        this->tryRefinement(stage_one_reference, stage_one_result, nullptr,
+                            context, result);
     };
     // 阶段一末轮跟踪权重：融化调度深退火后的实际量，阶段二精化
     // 的驱动力来源，退火到地板后精化已无可释放的驱动力
@@ -826,9 +857,8 @@ iLQRPostStageResult iLQRPostStage::run(
     if (weight_skip) {
         auto candidate = build_stage_one_candidate();
         if (candidate.trajectory.has_value()) {
-            result.status = iLQRPostStageStatus::SUCCESS_STAGE_ONE_ONLY;
-            result.used_fallback = false;
-            result.trajectory = std::move(*candidate.trajectory);
+            result.diagnostics.degraded_reason = "stage_two_tracking_weight_exhausted";
+            accept_stage_one(std::move(*candidate.trajectory));
             return result;
         }
         // 候选不过门：进入阶段二与原有降级链兜底
@@ -838,7 +868,21 @@ iLQRPostStageResult iLQRPostStage::run(
     iLQRReference stage_two_reference;
     bool stage_two_reference_ok = true;
     try {
-        stage_two_reference = reference_builder_->build(pruned_path);
+        // 撤除虚拟控制后仍需物理制动时间。几何变短时保留原时域，
+        // 仅增加参考采样密度，不修改步长和门控容差。
+        const auto& solver_config = solver_->config();
+        const double length = pruned_path.length();
+        const double spacing = reference_builder_->sampleDist();
+        const auto nodes = stage_one_reference.poses.size();
+        if (solver_config.inner_use_virtual_control && nodes > 1 &&
+            length >= spacing && length < (nodes - 1) * spacing) {
+            auto config = solver_config;
+            config.reference_sample_dist = length / (nodes - 1);
+            const iLQRReferenceBuilder builder(config, vehicle_params_);
+            stage_two_reference = builder.build(pruned_path);
+        } else {
+            stage_two_reference = reference_builder_->build(pruned_path);
+        }
     } catch (const std::invalid_argument&) {
         // 退化诊断精细化：区分"点数不足"与"弧长不足一个重采样间距"
         // 两种子情形（后者典型为融化过度把有用段也压没），供人工排障
@@ -870,20 +914,16 @@ iLQRPostStageResult iLQRPostStage::run(
             stage_two_reference, gating.plan, warm_states, warm_controls,
             stage_two_weight, &stage_one_result.final_multipliers);
         if (stage_two.report.status == ApaILQRStatus::CONVERGED) {
-            // 驻留插入（逐接缝时间拉伸 + 时间戳线性重排）后过合法性门
-            Trajectory stage_two_output =
-                insertDwells(stage_two.states, stage_two_reference.dt,
-                             gating.seams, &result.diagnostics.seams);
-            // 交付曲率统一口径填充（几何 kappa + kappa_kinematic）
-            stage_two_output.finalizeKappa(vehicle_params_.wheelbase);
+            auto output = this->deliverCandidate(
+                stage_two.states, stage_two.controls, stage_two_reference.dt,
+                gating.seams, context, result.diagnostics);
             result.stage_two = std::move(stage_two);
-            if (validateOutput(stage_two_output, result.stage_two->states,
-                               result.stage_two->controls,
-                               original_path.length(), goal, esdf_map,
-                               footprint_model, &result.diagnostics)) {
+            if (output.has_value()) {
                 result.status = iLQRPostStageStatus::SUCCESS;
                 result.used_fallback = false;
-                result.trajectory = std::move(stage_two_output);
+                result.trajectory = std::move(*output);
+                this->tryRefinement(stage_two_reference, stage_one_result,
+                                    &gating, context, result);
                 return result;
             }
             // 阶段二解不过门：记录失败门项后继续尝试降级候选
@@ -895,11 +935,9 @@ iLQRPostStageResult iLQRPostStage::run(
         }
     }
     // ============ 候选二：阶段一降级（阶段一解 + 修剪 + 驻留插入）====
-    const auto candidate = build_stage_one_candidate();
+    auto candidate = build_stage_one_candidate();
     if (candidate.trajectory.has_value()) {
-        result.status = iLQRPostStageStatus::SUCCESS_STAGE_ONE_ONLY;
-        result.used_fallback = false;
-        result.trajectory = std::move(*candidate.trajectory);
+        accept_stage_one(std::move(*candidate.trajectory));
         return result;
     }
     if (candidate.available) {

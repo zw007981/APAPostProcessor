@@ -4,12 +4,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
 #include "core/iLQR/apa_ilqr_solver.h"
 #include "core/iLQR/ilqr_cost.h"
 #include "core/iLQR/ilqr_post_stage.h"
+#include "../src/core/iLQR/ilqr_delivery.h"
 #include "core/iLQR/ilqr_reference_builder.h"
 #include "core/iLQR/esdf_constraint.h"
 #include "spatial/esdf_map.h"
@@ -1001,16 +1003,24 @@ TEST(iLQRDwellInsertTest, RetimesWindowAndKeepsKinematics) {
         EXPECT_GT(output[i].getT(), output[i - 1].getT());
     }
     EXPECT_NEAR(output.back().getT(), 4.4, 1e-9);
-    // 驻留段内 |v|≤v_dwell（拉伸后同比减小）、|δ̇|≤ω_max；
-    // 静止段 v/a 近零语义逐点断言：|v|≤0.05+裕量；|a| 的上界为窗内原剖面
-    // 幅值 0.1——边缘斜坡重定时在窗口边沿 ρ→1（速率连续过渡到窗外），
-    // 边沿样本保持原速、平台区按 1/ρ² 缩放
+    // 对称斜坡上速度和伸缩率斜率同时反号，附加加速度同号。
+    // 伸缩率从1上升至1.8再回落，斜率绝对值1.6。
+    const double scale = std::sqrt(1.0 + 2.0 * 1.6 * 0.1);
+    const double tau = (scale - 1.0) / 1.6;
+    const double expected = -0.1 / (scale * scale) -
+                            (0.05 - 0.1 * tau) * 1.6 / std::pow(scale, 3);
+    EXPECT_NEAR(output[16].getA(), expected, 1e-12);
+    EXPECT_NEAR(output[28].getA(), expected, 1e-12);
+    EXPECT_NEAR(output[22].getA(), -0.1 / 3.24, 1e-12);
+    // 窗口两端沿用窗外状态，中点取对称导数。
+    EXPECT_NEAR(output[15].getA(), -0.1, 1e-12);
+    EXPECT_NEAR(output[29].getA(), -0.1, 1e-12);
     const double t_dwell_start = 15 * 0.1;
     for (const auto& pt : output) {
         if (pt.getT() >= t_dwell_start - 1e-9 &&
             pt.getT() <= t_dwell_start + 1.4 + 1e-9) {
             EXPECT_LE(std::abs(pt.getV()), 0.05 + 1e-9);
-            EXPECT_LE(std::abs(pt.getA()), 0.1 + 1e-6);
+            EXPECT_LE(std::abs(pt.getA()), std::abs(expected) + 1e-12);
             EXPECT_LE(std::abs(pt.getDeltaDot()), 0.5 + 1e-9);
         }
     }
@@ -1036,6 +1046,27 @@ TEST(iLQRDwellInsertTest, RetimesWindowAndKeepsKinematics) {
         << " pos=" << validation.max_kinematic_position_residual
         << " head=" << validation.max_kinematic_heading_residual_deg
         << " vel=" << validation.max_kinematic_velocity_residual;
+}
+
+// 时长已经满足需求时，窗口内的导数与时间戳均不应变化。
+TEST(iLQRDwellInsertTest, UnstretchedWindowPreservesSamples) {
+    PostStageFixture fixture;
+    iLQRAlignedVec<iLQRState> states(11, iLQRState::Zero());
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        states[i](ILQR_IDX_V) = 0.1 - 0.02 * i;
+        states[i](ILQR_IDX_A) = -0.2;
+        states[i](ILQR_IDX_OMEGA) = 0.03 * i;
+    }
+    std::vector<iLQRSeamReport> reports;
+    const auto output = fixture.post_stage.insertDwells(
+        states, 0.1, {iLQRSeamPlan{5, 1, 9, 0.0, 0.0, 0.0}}, &reports);
+    ASSERT_EQ(output.size(), states.size());
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        EXPECT_NEAR(output[i].getT(), 0.1 * i, 1e-12);
+        EXPECT_EQ(output[i].getV(), states[i](ILQR_IDX_V));
+        EXPECT_EQ(output[i].getA(), states[i](ILQR_IDX_A));
+        EXPECT_EQ(output[i].getDeltaDot(), states[i](ILQR_IDX_OMEGA));
+    }
 }
 
 // 边缘斜坡重定时钉住「窗口边界速度断点」伪影的修复：窗速未受帽约束的
@@ -1085,7 +1116,7 @@ TEST(iLQRDwellInsertTest, FastWindowFlanksKeepBoundaryResidualBelowGate) {
         }
     }
     // Δδ≈0.3 → T_resteer≈1.1 s、T_dwell≈1.32 s（量化 1.4 s），窗口
-    // 原长 1.0 s → 平台倍率 r=1.5（阶跃倍率下边界残差必然超阈）
+    // 原长1.0秒，伸缩率在中点达到1.8。
     const std::vector<iLQRSeamPlan> seams = {
         iLQRSeamPlan{20, 15, 25, 0.0, 0.0, 0.0}};
     std::vector<iLQRSeamReport> reports;
@@ -1292,6 +1323,8 @@ TEST(iLQRPostStageTest, SkipStageTwoWhenWeightExhausted) {
     const auto skipped = skip_post_stage.run(path, reference, stage_one, goal,
                                              esdf_map, footprint_model);
     EXPECT_EQ(skipped.status, iLQRPostStageStatus::SUCCESS_STAGE_ONE_ONLY);
+    EXPECT_EQ(skipped.diagnostics.degraded_reason,
+              "stage_two_tracking_weight_exhausted");
     EXPECT_FALSE(skipped.stage_two.has_value());
     EXPECT_FALSE(skipped.used_fallback);
     EXPECT_FALSE(skipped.trajectory.empty());
@@ -1525,11 +1558,172 @@ TEST(iLQRPostStageTest, StageOneCandidateAlsoIllegalFallsBack) {
     EXPECT_NEAR(result.trajectory.back().x, 1.85, 1e-6);
 }
 
-// 校验分层：质量指标全面超标（窗端 ω 0.56 超包络、接缝速度 0.1 超阈、
-// 窗内速度 0.2 超帽、驻留时长不足、maneuver 数倒挂、控制盒过冲 0.5）但
-// 合法性门全清的候选必须放行——质量指标全量记录（含逐项 passed 标记）
-// 供方案比较，不再作为回退触发条件
-TEST(iLQRValidationLayerTest, MetricViolationsDoNotFailGate) {
+// 伸缩比按导数阶次取一次、二次和三次根，转角无法靠减速修复。
+TEST(iLQRDeliveryTest, DerivativeOrdersAndSteeringInfeasibility) {
+    iLQRConfig limits;
+    DeliveryPeaks peaks;
+    EXPECT_FALSE(std::isfinite(peaks.requiredScale(limits)));
+    peaks.valid = true;
+    peaks.jerk = 8.0 * limits.inner_jerk_max;
+    EXPECT_NEAR(peaks.requiredScale(limits), 2.0, 1e-8);
+    peaks.steer_acceleration = 9.0 * limits.inner_steer_accel_max;
+    EXPECT_NEAR(peaks.requiredScale(limits), 3.0, 1e-8);
+    peaks.rate = 4.0 * limits.reference_omega_max;
+    EXPECT_NEAR(peaks.requiredScale(limits), 4.0, 1e-8);
+    peaks.steer = limits.reference_delta_max + 1e-6;
+    EXPECT_FALSE(std::isfinite(peaks.requiredScale(limits)));
+}
+
+// 仅速度或转角序列出现尖峰，不能被伪造的零导数掩盖。
+TEST(iLQRDeliveryTest, NonUniformTimeDifferencesAndInvalidSamples) {
+    Trajectory trajectory;
+    for (const double time : {0.0, 0.1, 0.3}) {
+        TrajectoryPoint point(0.0, 0.0, 0.0);
+        point.setT(time);
+        point.setV(time > 0.2 ? -0.1 : 0.0);
+        point.setA(0.0);
+        point.setDelta(time > 0.2 ? 0.05 : 0.0);
+        point.setDeltaDot(0.0);
+        trajectory.push_back(point);
+    }
+    const auto measured = MeasureDelivery(trajectory);
+    ASSERT_TRUE(measured.valid);
+    EXPECT_NEAR(measured.acceleration, 0.5, 1e-12);
+    EXPECT_NEAR(measured.rate, 0.25, 1e-12);
+    EXPECT_NEAR(measured.jerk, 0.5 / 0.15, 1e-12);
+    EXPECT_NEAR(measured.steer_acceleration, 0.25 / 0.15, 1e-12);
+    trajectory.back().setT(0.1);
+    EXPECT_FALSE(MeasureDelivery(trajectory).valid);
+    trajectory.back().setT(0.3);
+    trajectory.back().setDelta(std::numeric_limits<double>::quiet_NaN());
+    EXPECT_FALSE(MeasureDelivery(trajectory).valid);
+}
+
+// 拉长时钟只改变时间导数，不可裁剪状态或修改几何位置。
+TEST(iLQRDeliveryTest, UniformStretchPreservesGeometryAndDerivativeOrders) {
+    const iLQRConfig limits;
+    iLQRAlignedVec<iLQRState> states(3, iLQRState::Zero());
+    Trajectory input;
+    for (int i = 0; i < 3; ++i) {
+        TrajectoryPoint point(i * 0.05, 0.0, 0.0);
+        point.setT(i * 0.1);
+        point.setV(0.5);
+        point.setA(0.2);
+        point.setDelta(i * 0.08);
+        point.setDeltaDot(0.8);
+        input.push_back(point);
+    }
+    std::vector<iLQRSeamReport> reports;
+    const auto output = FitDeliveryClock(input, states, 0.1, {}, limits, reports);
+    ASSERT_EQ(output.size(), input.size());
+    const auto measured = MeasureDelivery(output);
+    ASSERT_TRUE(measured.valid);
+    EXPECT_LE(measured.rate, limits.reference_omega_max);
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        EXPECT_EQ(output[i].x, input[i].x);
+        EXPECT_EQ(output[i].getDelta(), input[i].getDelta());
+        EXPECT_NEAR(output[i].getT(), 2.0 * input[i].getT(), 1e-8);
+        EXPECT_NEAR(output[i].getV(), 0.25, 1e-8);
+        EXPECT_NEAR(output[i].getA(), 0.05, 1e-8);
+    }
+}
+
+// 对同一窗口保留匀速候选，变速方案只能更短或相等。
+TEST(iLQRDeliveryTest, AdaptiveClockKeepsFeasibleUniformCandidate) {
+    PostStageFixture fixture;
+    iLQRAlignedVec<iLQRState> states(61, iLQRState::Zero());
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        states[i](ILQR_IDX_X) = i * 0.01;
+        states[i](ILQR_IDX_V) = 0.1;
+    }
+    const std::vector<iLQRSeamPlan> seams{{30, 29, 31, 0, 0, 0}};
+    std::vector<iLQRSeamReport> reports;
+    const auto provisional =
+        fixture.post_stage.insertDwells(states, 0.1, seams, &reports);
+    auto uniform_reports = reports;
+    auto limits = fixture.post_config;
+    limits.post_adaptive_clock = false;
+    const auto uniform = FitDeliveryClock(provisional, states, 0.1, seams,
+                                          limits, uniform_reports);
+    limits.post_adaptive_clock = true;
+    const auto local =
+        FitDeliveryClock(provisional, states, 0.1, seams, limits, reports);
+    EXPECT_LE(local.back().getT(), uniform.back().getT());
+    EXPECT_GE(reports.front().dwell_duration, reports.front().t_dwell);
+    EXPECT_LE(MeasureDelivery(local).jerk, limits.inner_jerk_max);
+    EXPECT_THROW(FitDeliveryClock(provisional, states, 0.1, {}, limits, reports),
+                 std::invalid_argument);
+}
+
+// 单步航向误差虽小，但累积后不可由真实控制解释。
+TEST(iLQRValidationLayerTest, RejectsAccumulatedVirtualHeading) {
+    PostStageFixture fixture;
+    auto config = fixture.solver_config;
+    config.inner_use_virtual_control = true;
+    ApaILQRSolver solver(config, &fixture.dynamics, &fixture.cost_evaluator);
+    ValidateOutputAccessor accessor(fixture.post_config, &fixture.reference_builder,
+                                    &solver, MakeVehicleParams());
+    const GridMap grid(0.1, 300, 200, Position{-15.0, -10.0}, {});
+    const ESDFMap map(grid);
+    const VehicleFootprintModel footprint(MakeVehicleParams(), 233, 2, 2);
+    const iLQRAlignedVec<iLQRState> states(9, iLQRState::Zero());
+    const iLQRAlignedVec<iLQRControl> controls(8, iLQRControl::Zero());
+    Trajectory trajectory;
+    for (int k = 0; k <= 8; ++k) {
+        TrajectoryPoint point(0.0, 0.0, std::min(k, 8 - k) * DEG2RAD);
+        point.setT(k * 0.1);
+        point.setV(0.0);
+        point.setA(0.0);
+        point.setDelta(0.0);
+        point.setDeltaDot(0.0);
+        trajectory.push_back(point);
+    }
+    iLQRPostStageDiagnostics diag;
+    EXPECT_FALSE(accessor.validateOutput(trajectory, states, controls, 1.0,
+                                          trajectory.back(), map, footprint, &diag));
+    EXPECT_EQ(diag.failed_check, "physical_heading_prefix");
+    EXPECT_NEAR(diag.measured_value, 4.0, 1e-10);
+}
+
+// 交付轨迹和内部状态独立核对，低速末点也不能豁免。
+TEST(iLQRValidationLayerTest, DeliveredControlsAndClockAreHardLimits) {
+    PostStageFixture fixture;
+    const Path path = BuildXPolyline({0.0, 1.0, -1.0});
+    const auto reference = BuildReference(path);
+    const auto first = fixture.solver.solveStageOne(reference);
+    GridMap grid(0.1, 300, 200, Position{-15.0, -10.0}, {});
+    const ESDFMap map(grid);
+    const VehicleFootprintModel footprint(MakeVehicleParams(), 233, 2, 2);
+    TrajectoryPoint goal(-1.0, 0, 0);
+    const auto good = fixture.post_stage.run(path, reference, first, goal,
+                                              map, footprint);
+    ASSERT_EQ(good.status, iLQRPostStageStatus::SUCCESS);
+    ValidateOutputAccessor accessor(fixture.post_config,
+                                    &fixture.reference_builder, &fixture.solver,
+                                    MakeVehicleParams());
+    const auto reject = [&](const auto& mutate) {
+        auto output = good.trajectory;
+        mutate(output.back(), output[output.size() - 2]);
+        iLQRPostStageDiagnostics diag;
+        EXPECT_FALSE(accessor.validateOutput(
+            output, good.stage_two->states, good.stage_two->controls,
+            path.length(), goal, map, footprint, &diag));
+    };
+    reject([](auto& point, const auto&) { point.setDelta(0.48); });
+    reject([](auto& point, const auto& prev) { point.setT(prev.getT()); });
+    reject([](auto& point, const auto& prev) {
+        point.setA(prev.getA() + 1.51 * (point.getT() - prev.getT()));
+    });
+    reject([](auto& point, const auto& prev) {
+        point.setDeltaDot(prev.getDeltaDot() + 1.01 * (point.getT() - prev.getT()));
+    });
+    reject([](auto& point, const auto& prev) {
+        point.setDelta(prev.getDelta() + 0.401 * (point.getT() - prev.getT()));
+    });
+}
+
+// 超出原控制盒即拒绝，其他质量诊断仍完整保留。
+TEST(iLQRValidationLayerTest, ControlViolationFailsAlongsideMetrics) {
     PostStageFixture fixture;
     // 先跑通保留换挡场景，取得合法输出轨迹与阶段二结果作为校验输入基底
     const Path path = BuildXPolyline({0.0, 1.0, -1.0});
@@ -1559,17 +1753,20 @@ TEST(iLQRValidationLayerTest, MetricViolationsDoNotFailGate) {
                                        /*seam_speed=*/0.1,
                                        /*window_max_speed=*/0.2,
                                        /*window_end_omega=*/0.56});
-    // 控制盒过冲注入：|j| 超盒 0.5（> 0.3 参考阈值）——j/η 不进入输出
-    // 轨迹契约，物理可执行性由状态幅值门独立保证
-    auto doctored_controls = good.stage_two->controls;
-    doctored_controls[0](ILQR_IDX_JERK) =
-        fixture.solver_config.inner_jerk_max + 0.5;
-    EXPECT_TRUE(accessor.validateOutput(good.trajectory, good.stage_two->states,
-                                        doctored_controls, path.length(), goal,
-                                        esdf_map, footprint_model, &diag));
-    EXPECT_TRUE(diag.failed_check.empty());
-    // 质量指标全量记录：控制过冲/接缝四项/manuever 数/长度比逐项在场，
-    // 注入的超标项 passed=false 但未否决输出
+    const auto validate = [&](const auto& controls) {
+        return accessor.validateOutput(good.trajectory, good.stage_two->states,
+                                       controls, path.length(), goal, esdf_map,
+                                       footprint_model, &diag);
+    };
+    EXPECT_TRUE(validate(good.stage_two->controls));
+    for (int axis = 0; axis < ILQR_CONTROL_DIM; ++axis) {
+        auto controls = good.stage_two->controls;
+        controls[0](axis) = axis == ILQR_IDX_JERK
+                                ? fixture.solver_config.inner_jerk_max + 1e-5
+                                : -fixture.solver_config.inner_steer_accel_max - 1e-5;
+        EXPECT_FALSE(validate(controls));
+        EXPECT_EQ(diag.failed_check, "control_amplitude");
+    }
     std::vector<std::string> metric_names;
     metric_names.reserve(diag.metric_checks.size());
     for (const auto& check : diag.metric_checks) {
@@ -1577,7 +1774,7 @@ TEST(iLQRValidationLayerTest, MetricViolationsDoNotFailGate) {
     }
     EXPECT_THAT(metric_names,
                 ::testing::UnorderedElementsAre(
-                    "control_amplitude", "seam_zero_speed", "dwell_duration",
+                    "seam_zero_speed", "dwell_duration",
                     "dwell_window_speed", "dwell_window_end_omega",
                     "maneuver_count", "length_ratio"));
     const auto find_metric = [&diag](const std::string& name) {
@@ -1585,7 +1782,6 @@ TEST(iLQRValidationLayerTest, MetricViolationsDoNotFailGate) {
                             diag.metric_checks.end(),
                             [&name](const auto& c) { return c.name == name; });
     };
-    EXPECT_FALSE(find_metric("control_amplitude")->passed);
     EXPECT_FALSE(find_metric("seam_zero_speed")->passed);
     EXPECT_FALSE(find_metric("dwell_duration")->passed);
     EXPECT_FALSE(find_metric("dwell_window_speed")->passed);
@@ -1642,12 +1838,15 @@ TEST(iLQRValidationLayerTest, GateFailureRecordedAlongsideAllMeasurements) {
                     "collision", "terminal_position", "terminal_heading",
                     "kinematic_position", "kinematic_heading",
                     "kinematic_velocity", "kinematic_steer", "amplitude",
-                    "amplitude_delta", "amplitude_omega"));
+                    "amplitude_delta", "amplitude_omega", "control_amplitude",
+                    "delivery_clock", "delivery_speed", "delivery_accel",
+                    "delivery_steer", "delivery_rate", "delivery_jerk",
+                    "delivery_eta"));
 }
 
 // 合法性门：状态幅值（v/a/δ/ω 输出轨迹契约直接消费的量）超标必须拦截——
 // 注入 |v| 超过 v_max + amplitude_check_tol 的状态，门判失败且诊断指向
-// amplitude；控制量同量级超标（上例）则不否决，两项归类不容互换
+// amplitude。
 TEST(iLQRValidationLayerTest, StateAmplitudeViolationFailsGate) {
     PostStageFixture fixture;
     const Path path = BuildXPolyline({0.0, 1.0, -1.0});
@@ -1763,11 +1962,8 @@ TEST(iLQRValidationLayerTest, AmplitudeBoundaryIsInclusive) {
     EXPECT_GT(amplitude_check->measured, 0.0);
 }
 
-// δ/ω 按量相对容差：δ 在低速/驻留点（|v|<v_dwell）的超限不产生曲率、
-// 豁免复检（与「停稳后前轮转角无物理要求」同一设计语义）；行驶点的
-// δ 超限按相对容差 0.2% 判定；ω 全点复检。原统一绝对容差在 δ 量纲上
-// 等价于允许 κ=113%·κ_max（校验门比验收门宽），按量分设后口径对齐
-TEST(iLQRValidationLayerTest, DeltaCheckedOnlyAtDrivingPointsWithRelTol) {
+// 停驻与行驶状态使用同一个绝对转角上限，不留相对豁免。
+TEST(iLQRValidationLayerTest, SteeringLimitIncludesStationaryAndTerminal) {
     PostStageFixture fixture;
     const Path path = BuildXPolyline({0.0, 1.0, -1.0});
     const iLQRReference reference = BuildReference(path);
@@ -1784,48 +1980,22 @@ TEST(iLQRValidationLayerTest, DeltaCheckedOnlyAtDrivingPointsWithRelTol) {
     ValidateOutputAccessor accessor(fixture.post_config,
                                     &fixture.reference_builder, &fixture.solver,
                                     MakeVehicleParams());
-    const double delta_max = fixture.solver_config.cost_delta_max;
-    // 驻留点（|v|<v_dwell）δ 超限 50%：豁免，门应通过
-    {
-        auto states = good.stage_two->states;
-        states[0](ILQR_IDX_V) = 0.0;
-        states[0](ILQR_IDX_DELTA) = 1.5 * delta_max;
-        iLQRPostStageDiagnostics diag;
-        diag.input_maneuver_count = 2;
-        EXPECT_TRUE(accessor.validateOutput(
-            good.trajectory, states, good.stage_two->controls, path.length(),
-            goal, esdf_map, footprint_model, &diag));
-        const auto check = std::find_if(
-            diag.gate_checks.begin(), diag.gate_checks.end(),
-            [](const auto& c) { return c.name == "amplitude_delta"; });
-        ASSERT_NE(check, diag.gate_checks.end());
-        EXPECT_TRUE(check->passed);
-    }
-    // 行驶点（|v|≥v_dwell）δ 超限 3%（>2% 相对容差）：拦截并指向
-    // amplitude_delta
-    {
-        auto states = good.stage_two->states;
-        states[0](ILQR_IDX_V) = fixture.post_config.post_v_dwell;
-        states[0](ILQR_IDX_DELTA) = 1.03 * delta_max;
-        iLQRPostStageDiagnostics diag;
-        diag.input_maneuver_count = 2;
-        EXPECT_FALSE(accessor.validateOutput(
-            good.trajectory, states, good.stage_two->controls, path.length(),
-            goal, esdf_map, footprint_model, &diag));
-        EXPECT_EQ(diag.failed_check, "amplitude_delta");
-        EXPECT_DOUBLE_EQ(diag.threshold,
-                         fixture.post_config.post_amplitude_check_rel_tol);
-    }
-    // 行驶点 δ 在容差内侧（+1%）：放行
-    {
-        auto states = good.stage_two->states;
-        states[0](ILQR_IDX_V) = fixture.post_config.post_v_dwell;
-        states[0](ILQR_IDX_DELTA) = 1.01 * delta_max;
-        iLQRPostStageDiagnostics diag;
-        diag.input_maneuver_count = 2;
-        EXPECT_TRUE(accessor.validateOutput(
-            good.trajectory, states, good.stage_two->controls, path.length(),
-            goal, esdf_map, footprint_model, &diag));
+    const double limit = fixture.post_config.reference_delta_max;
+    for (const double ratio : {1.0, 1.00001, 1.01, 1.5}) {
+        for (const double speed : {0.0, fixture.post_config.post_v_dwell}) {
+            auto states = good.stage_two->states;
+            states.back()(ILQR_IDX_V) = speed;
+            states.back()(ILQR_IDX_DELTA) = -ratio * limit;
+            iLQRPostStageDiagnostics diag;
+            const bool valid = accessor.validateOutput(
+                good.trajectory, states, good.stage_two->controls,
+                path.length(), goal, esdf_map, footprint_model, &diag);
+            EXPECT_EQ(valid, ratio == 1.0);
+            if (!valid) {
+                EXPECT_EQ(diag.failed_check, "amplitude_delta");
+                EXPECT_DOUBLE_EQ(diag.threshold, 0.0);
+            }
+        }
     }
 }
 

@@ -52,7 +52,7 @@ AlOuterLoop::AlOuterLoop(const iLQRConfig& config) : config_(config) {
         throw std::invalid_argument(
             "AlOuterLoop: 代价配置幅值边界必须为正、w_ref,0 非负有限");
     }
-    // 归一化尺度一次算出（5N 循环内不再逐元素分派）
+    // 归一化尺度一次算出（5(N+1) 循环内不再逐元素分派）
     for (int i = 0; i < ILQR_AMPLITUDE_CONSTRAINT_DIM; ++i) {
         amplitude_scales_[static_cast<std::size_t>(i)] =
             AmplitudeScale(config_, i);
@@ -64,7 +64,7 @@ void AlOuterLoop::reset() {
     round_ = 0;
     mu_terminal_ = config_.outer_first_round_mu;
     mu_amplitude_ = config_.outer_amplitude_mu_initial;
-    // 逐元素模式的状态在下一次更新/初始化乘子时按 5N 尺寸重建
+    // 逐元素模式的状态在下一次更新/初始化乘子时按 5(N+1) 尺寸重建
     amplitude_mu_vec_.resize(0);
     prev_element_violation_.resize(0);
     mu_calibrated_ = config_.outer_first_round_mu;
@@ -146,14 +146,13 @@ AlConstraintSnapshot AlOuterLoop::measure(
         throw std::invalid_argument(
             "AlOuterLoop: 状态/缺陷数量必须与参考位姿一致（N+1）");
     }
-    const std::size_t num_steps = num_poses - 1;
     AlConstraintSnapshot snapshot;
     // 幅值不等式残差：与代价求值层同一组公式（v²/a²/ω² 平方形态 +
     snapshot.amplitude_g.resize(
-        static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * num_steps));
+        static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * num_poses));
     double violation_sq = 0.0;
     double max_violation = 0.0;
-    for (std::size_t k = 0; k < num_steps; ++k) {
+    for (std::size_t k = 0; k < num_poses; ++k) {
         const iLQRState& x = states[k];
         const auto base =
             static_cast<Eigen::Index>(ILQR_AMPLITUDE_CONSTRAINT_DIM * k);
@@ -233,7 +232,7 @@ bool AlOuterLoop::update(const AlConstraintSnapshot& snapshot, double base_cost,
         multipliers->amplitude_lambda.size() != snapshot.amplitude_g.size() ||
         multipliers->amplitude_mu.size() != snapshot.amplitude_g.size()) {
         throw std::invalid_argument(
-            "AlOuterLoop: 乘子尺寸必须与约束残差快照一致（5N）");
+            "AlOuterLoop: 乘子尺寸必须与约束残差快照一致（5(N+1)）");
     }
     // 首轮先标定终点 μ⁰：J_s′/max(‖c‖², ε_μ) clip 进 [μ_min, μ_max]，
     if (!mu_calibrated_flag_) {

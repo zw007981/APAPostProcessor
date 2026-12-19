@@ -8,6 +8,29 @@
 #include <stdexcept>
 
 namespace apa_post_processor {
+namespace {
+// 取物理控制的绝对上限，回推、前推和初值检查共用。
+iLQRControl ControlLimits(const iLQRConfig& config) {
+    return {config.inner_jerk_max, config.inner_steer_accel_max};
+}
+
+// 紧凑求解器只在写回时散布，输入必须先按自由索引抽行。
+template <int Dim>
+Eigen::Matrix<double, Dim, ILQR_STATE_DIM> FeedbackGain(
+    const typename BoxQpSolver<Dim>::Result& result,
+    const Eigen::Matrix<double, Dim, ILQR_STATE_DIM>& mixed) {
+    if (result.free_dim == Dim) {
+        return -BoxQpSolver<Dim>::SolveFreeExpanded(result, mixed);
+    }
+    Eigen::Matrix<double, Dim, ILQR_STATE_DIM> compact;
+    compact.setZero();
+    for (int row = 0; row < result.free_dim; ++row) {
+        compact.row(row) = mixed.row(result.free_indices[row]);
+    }
+    return -BoxQpSolver<Dim>::SolveFreeExpanded(result, compact);
+}
+}
+
 template <bool UseVirtualControl>
 MsIlqrSolverT<UseVirtualControl>::MsIlqrSolverT(
     const iLQRConfig& config, const BicycleDynamics* dynamics,
@@ -59,6 +82,16 @@ MsIlqrSolverT<UseVirtualControl>::MsIlqrSolverT(
         throw std::invalid_argument(
             "MsIlqrSolver: domain_guard_margin 必须为非负有限值");
     }
+    if constexpr (UseVirtualControl) {
+        const auto weight = config_.inner_virtual_control_weight;
+        const auto retention = config_.inner_virtual_control_retention;
+        if (!std::isfinite(config_.inner_defect_damping_scale) ||
+            config_.inner_defect_damping_scale < 0.0 ||
+            !std::isfinite(weight) || weight <= 0.0 ||
+            !(retention >= 0.0 && retention < 1.0)) {
+            throw std::invalid_argument("联合求解的阻尼系数、缺陷罚权或保留比例无效");
+        }
+    }
     rho_reg_ = config_.inner_reg_initial;
     merit_mu_ = config_.inner_merit_mu0;
 }
@@ -81,36 +114,61 @@ MsIlqrResult MsIlqrSolverT<UseVirtualControl>::solve(
     if (initial_controls.size() != num_steps) {
         throw std::invalid_argument("MsIlqrSolver: 控制初值数量必须为 N");
     }
+    // 只有可行热启动才能保证投影前推在零步长复现名义轨迹。
+    const auto limits = ControlLimits(config_);
+    for (const auto& control : initial_controls) {
+        if (!(control.cwiseAbs().array() <= limits.array()).all()) {
+            throw std::invalid_argument("MsIlqrSolver: 控制初值超限或非有限");
+        }
+    }
     if (!std::isfinite(reference.dt) || reference.dt <= 0.0) {
         throw std::invalid_argument("MsIlqrSolver: 参考轨迹 dt 必须为正有限值");
     }
-    prepareWorkspace(num_steps);
-    setShootingLookup(reference.shooting_nodes);
-    // 虚拟控制初始化：非空直接热启动，空则反解自初值轨迹（首轮 rollout
-    // 恰好复现初值、初始缺陷恒零——ALTRO 不可行初始化的 w⁰ 构造）
+    const bool cold = num_steps_ == 0;
+    this->prepareWorkspace(num_steps);
+    this->setShootingLookup(reference.shooting_nodes);
+    if (UseVirtualControl && initial_virtual_controls != nullptr) {
+        if (initial_virtual_controls->size() != num_steps) {
+            throw std::invalid_argument("初始虚拟控制数量必须等于区间数");
+        }
+        // 显式输入按动力学重建状态，后续与普通状态注入完全共用。
+        auto injected = initial_states;
+        for (std::size_t k = 0; k < num_steps; ++k) {
+            injected[k + 1] = dynamics_->step(injected[k], initial_controls[k],
+                                               reference.stepDt(k)) +
+                              (*initial_virtual_controls)[k];
+        }
+        this->setNominalTrajectory(reference, injected, initial_controls);
+    } else {
+        this->setNominalTrajectory(reference, initial_states, initial_controls);
+    }
+    this->evaluateNominal(reference, multipliers, cost_input);
     if constexpr (UseVirtualControl) {
-        if (initial_virtual_controls != nullptr) {
-            if (initial_virtual_controls->size() != num_steps) {
-                throw std::invalid_argument(
-                    "MsIlqrSolver: 虚拟控制初值数量必须为 N");
+        // 仅当状态曲率超过同一步的缺陷罚曲率时提高初始阻尼。
+        if (cold && defect_norm_ > 0.0) {
+            double curvature = 0.0;
+            for (std::size_t k = 0; k < num_steps_; ++k) {
+                const auto& stage = cost_eval_.stages[k];
+                const double diagonal = stage.lxx.diagonal().maxCoeff();
+                if (diagonal > config_.inner_virtual_control_weight * step_dt_[k]) {
+                    curvature = std::max(curvature, diagonal);
+                }
             }
-            virtual_controls_ = *initial_virtual_controls;
-        } else {
-            virtual_controls_ =
-                computeVirtualControls(reference, initial_states,
-                                       initial_controls);
+            rho_reg_ = std::clamp(config_.inner_defect_damping_scale * curvature,
+                                  config_.inner_reg_initial, config_.inner_reg_max);
         }
     }
-    setNominalTrajectory(reference, initial_states, initial_controls);
-    evaluateNominal(reference, multipliers, cost_input);
-    computeJacobians(reference);
+    this->computeJacobians(reference);
     backward_pass_count_ = 0;
     linear_rollout_count_ = 0;
     nonlinear_rollout_count_ = 0;
     qp_factorization_count_ = 0;
+    joint_qps_ = 0;
+    retained_qps_ = 0;
     domain_guard_rejections_ = 0;
     history_.clear();
     MsIlqrResult result;
+    result.initial_damping = rho_reg_;
     result.initial_cost = total_cost_;
     result.initial_defect_norm = defect_norm_;
     for (int iter = 1; iter <= config_.inner_max_iterations; ++iter) {
@@ -119,9 +177,7 @@ MsIlqrResult MsIlqrSolverT<UseVirtualControl>::solve(
         double accepted_cost = 0.0;
         int passes_this_iter = 0;
         int trials_this_iter = 0;
-        // B1 旧增益复用（默认关闭）：上一迭代 BP 产物有效且连续复用未达
-        // 上限时，用旧 k/K 与旧 EC 试跑 α=1——接受则跳过本轮 BP 直接
-        // 进入下一迭代；拒绝则回退（本迭代照常全 BP，与关闭逐位一致）
+        // 尝试复用仍然有效的闭环策略，拒绝后重新回推。
         bool reused_gains = false;
         if (config_.inner_gain_reuse_consecutive_limit > 0 && gains_valid_ &&
             gain_reuse_count_ < config_.inner_gain_reuse_consecutive_limit &&
@@ -141,6 +197,8 @@ MsIlqrResult MsIlqrSolverT<UseVirtualControl>::solve(
                     if (!increaseReg()) {
                         result.status = MsIlqrStatus::REGULARIZATION_OVERFLOW;
                         result.iterations = iter - 1;
+                        result.joint_qps = joint_qps_;
+                        result.retained_qps = retained_qps_;
                         result.final_cost = total_cost_;
                         result.final_defect_norm = defect_norm_;
                         result.domain_guard_rejections = domain_guard_rejections_;
@@ -168,7 +226,8 @@ MsIlqrResult MsIlqrSolverT<UseVirtualControl>::solve(
                     return result;
                 }
             }
-            gains_valid_ = true;
+            // 缺陷变化会使第三维的基向量失效，闭合后才可复用。
+            gains_valid_ = !UseVirtualControl || defect_norm_ == 0.0;
         }
         // 接受：ρ_reg 按既有 LM 调度收缩
         decreaseReg();
@@ -204,6 +263,8 @@ MsIlqrResult MsIlqrSolverT<UseVirtualControl>::solve(
             break;
         }
     }
+    result.joint_qps = joint_qps_;
+    result.retained_qps = retained_qps_;
     result.final_cost = total_cost_;
     result.final_defect_norm = defect_norm_;
     result.domain_guard_rejections = domain_guard_rejections_;
@@ -233,11 +294,11 @@ void MsIlqrSolverT<UseVirtualControl>::prepareWorkspace(std::size_t num_steps) {
     defects_.resize(nodes);
     controls_.resize(num_steps);
     cand_controls_.resize(num_steps);
-    virtual_controls_.resize(num_steps);
-    cand_virtual_controls_.resize(num_steps);
-    virtual_feedforward_.resize(num_steps);
-    virtual_gain_.resize(num_steps);
-    dw_lin_.resize(num_steps);
+    if constexpr (UseVirtualControl) {
+        virtual_controls_.resize(num_steps);
+        cand_virtual_controls_.resize(num_steps);
+        defect_policy_.resize(num_steps);
+    }
     jac_A_.resize(num_steps);
     jac_B_.resize(num_steps);
     q_x_.resize(num_steps);
@@ -286,24 +347,39 @@ void MsIlqrSolverT<UseVirtualControl>::setNominalTrajectory(
     syncStepDt(reference);
     states_[0] = initial_states[0];
     defects_[0].setZero();
-    // 初始名义建立：零反馈开环积分，滚动状态被动力学覆写、打靶状态直接
-    // 注入初值，缺陷仅在打靶节点非零
+    // 稀疏模式只注入打靶点，联合模式注入全部状态。
     for (std::size_t k = 0; k < num_steps_; ++k) {
         controls_[k] = initial_controls[k];
         iLQRState integral =
             dynamics_->step(states_[k], controls_[k], step_dt_[k]);
-        if constexpr (UseVirtualControl) {
-            integral += virtual_controls_[k];
-        }
-        if (is_shooting_[k + 1]) {
+        // 联合模式等价于逐点打靶，完整保留当前状态猜测。
+        if (UseVirtualControl || is_shooting_[k + 1]) {
             defects_[k + 1] = integral - initial_states[k + 1];
             states_[k + 1] = initial_states[k + 1];
+            // 状态与缺陷须处于相同的航向分支，避免零步跳变整圈。
+            double& error = defects_[k + 1](ILQR_IDX_THETA);
+            if (std::abs(error) > PI) {
+                error = WrapAngle(error);
+                states_[k + 1](ILQR_IDX_THETA) = integral(ILQR_IDX_THETA) - error;
+            }
+            if constexpr (UseVirtualControl) {
+                if (!defects_[k + 1].allFinite()) {
+                    throw std::invalid_argument("动力学缺陷必须为有限值");
+                }
+                is_shooting_[k + 1] = !defects_[k + 1].isZero(0.0);
+            }
         } else {
             states_[k + 1] = integral;
             defects_[k + 1].setZero();
         }
     }
-    defect_norm_ = DefectNorm(defects_);
+    defect_norm_ = MsIlqrSolverT::DefectNorm(defects_);
+    if constexpr (UseVirtualControl) {
+        virtual_controls_.resize(defect_norm_ == 0.0 ? 0 : num_steps_);
+        for (std::size_t k = 0; k < virtual_controls_.size(); ++k) {
+            virtual_controls_[k] = -defects_[k + 1];
+        }
+    }
 }
 
 template <bool UseVirtualControl>
@@ -319,7 +395,7 @@ void MsIlqrSolverT<UseVirtualControl>::evaluateNominal(const iLQRReference& refe
         double w_cost = 0.0;
         for (std::size_t k = 0; k < num_steps_; ++k) {
             w_cost += 0.5 * config_.inner_virtual_control_weight * step_dt_[k] *
-                      virtual_controls_[k].squaredNorm();
+                      defects_[k + 1].squaredNorm();
         }
         total_cost_ += w_cost;
     }
@@ -401,6 +477,60 @@ iLQRStateHessian MsIlqrSolverT<UseVirtualControl>::UpdateValueHessian(
 }
 
 template <bool UseVirtualControl>
+bool MsIlqrSolverT<UseVirtualControl>::solveJointStep(
+    std::size_t k, const iLQRState& z, const iLQRStateHessian& q_xx,
+    const iLQRControlStateHessian& q_ux, const BoxQpSolver<>::Problem& problem,
+    iLQRStateHessian& value_hessian, iLQRState& value_gradient) {
+    auto& policy = defect_policy_[k];
+    // 联合变量为两维真实控制增量和一维全步剩余缺陷长度。
+    constexpr int DIM = ILQR_CONTROL_DIM + 1;
+    constexpr int LAST = DIM - 1;
+    policy.axis = -defects_[k + 1] / policy.length;
+    const iLQRState cross = value_hessian * policy.axis;
+    BoxQpSolver<DIM>::Problem joint;
+    joint.hessian.topLeftCorner<LAST, LAST>() = problem.hessian;
+    joint.hessian.topRightCorner<LAST, 1>() = jac_B_[k].transpose() * cross;
+    joint.hessian.bottomLeftCorner<1, LAST>() =
+        joint.hessian.topRightCorner<LAST, 1>().transpose();
+    joint.hessian(LAST, LAST) = policy.axis.dot(cross) +
+        config_.inner_virtual_control_weight * step_dt_[k];
+    joint.gradient << problem.gradient, policy.axis.dot(z);
+    joint.lower << problem.lower, 0.0;
+    joint.upper << problem.upper, policy.cap;
+    joint.initial.setZero();
+    const auto solved = BoxQpSolver<DIM>{}.solve(joint);
+    if (solved.status != BoxQpSolver<DIM>::Status::CONVERGED) {
+        return false;
+    }
+    qp_factorization_count_ += solved.factorizations;
+    Eigen::Matrix<double, DIM, ILQR_STATE_DIM> mixed;
+    mixed.topRows<LAST>() = q_ux;
+    mixed.row(LAST) = cross.transpose() * jac_A_[k];
+    const auto gain = FeedbackGain(solved, mixed);
+    const auto& step = solved.x;
+    feedforward_[k] = step.head<LAST>();
+    gain_K_[k] = gain.topRows<LAST>();
+    ++joint_qps_;
+    retained_qps_ += step(LAST) > 0.0;
+    policy.feedforward = step(LAST);
+    policy.feedback = gain.row(LAST).transpose();
+    std::copy_n(solved.clamped.begin(), ILQR_CONTROL_DIM,
+                clamped_[k].begin());
+    // 对包括剩余缺陷在内的完整仿射律回代。
+    const iLQRStateHessian next =
+        q_xx + gain.transpose() * joint.hessian * gain +
+        gain.transpose() * mixed + mixed.transpose() * gain;
+    value_hessian = 0.5 * (next + next.transpose());
+    value_gradient = q_x_[k] + gain.transpose() *
+        (joint.hessian * step + joint.gradient) + mixed.transpose() * step;
+    value_S_[k] = value_hessian;
+    value_s_[k] = value_gradient;
+    dv1_ += step.dot(joint.gradient);
+    dv2_ += step.dot(joint.hessian * step);
+    return true;
+}
+
+template <bool UseVirtualControl>
 bool MsIlqrSolverT<UseVirtualControl>::backwardPass() {
     ++backward_pass_count_;
     const auto& stages = cost_eval_.stages;
@@ -415,8 +545,7 @@ bool MsIlqrSolverT<UseVirtualControl>::backwardPass() {
         const auto& stage = stages[k];
         const iLQRStateJacobian& jac_a = jac_A_[k];
         const iLQRControlJacobian& jac_b = jac_B_[k];
-        // 缺陷修正：ẑ = s' + S'·d[k+1]（右端索引；非打靶节点 d 恒为零，
-        // 直接复用 s' 跳过与零矩阵的乘积——打靶间隔 25，96% 的阶段受益）
+        // 缺陷按右端索引存储。已闭合节点直接复用价值梯度。
         const iLQRState z =
             is_shooting_[k + 1]
                 ? value_gradient + value_hessian * defects_[k + 1]
@@ -430,59 +559,32 @@ bool MsIlqrSolverT<UseVirtualControl>::backwardPass() {
         iLQRControlStateHessian q_ux =
             stage.lux + jac_b.transpose() * value_hessian * jac_a;
         q_uu += rho_reg_ * iLQRControlHessian::Identity();
-        // 虚拟控制增广：x⁺=f(x,u)+w ⟹ ∂x⁺/∂w=I。w 为无约束输入，
-        // 对 W=Q_ww 做 Schur 消元（先解 7×7 自由子问题）后再走既有
-        // 2 维 box-QP——消元保留价值函数最优值，box-QP 与关闭路径
-        // 完全同构
-        iLQRStateHessian q_xx_eff = q_xx;
-        iLQRControlHessian q_uu_eff = q_uu;
-        iLQRControlStateHessian q_ux_eff = q_ux;
-        iLQRControl q_u_eff = q_u;
-        iLQRState q_x_eff = q_x;
-        // w 消元的中间量（仅开关开启时赋值与消费）
-        Eigen::Matrix<double, ILQR_STATE_DIM, ILQR_CONTROL_DIM> t_u;
-        if constexpr (UseVirtualControl) {
-            const double w_weight_dt =
-                config_.inner_virtual_control_weight * step_dt_[k];
-            const iLQRState q_w =
-                w_weight_dt * virtual_controls_[k] + z;
-            iLQRStateHessian w_hessian = value_hessian;
-            w_hessian.diagonal().array() += w_weight_dt;
-            Eigen::LLT<iLQRStateHessian> w_llt(w_hessian);
-            if (w_llt.info() != Eigen::Success) {
-                return false;
-            }
-            const iLQRControlStateHessian q_uw =
-                jac_b.transpose() * value_hessian;
-            const iLQRStateHessian q_wx = value_hessian * jac_a;
-            t_u = w_llt.solve(q_uw.transpose());
-            const iLQRState t_w = w_llt.solve(q_w);
-            const iLQRStateHessian t_x = w_llt.solve(q_wx);
-            q_xx_eff = q_xx - q_wx.transpose() * t_x;
-            q_uu_eff = q_uu - q_uw * t_u;
-            q_ux_eff = q_ux - q_uw * t_x;
-            q_u_eff = q_u - q_uw * t_w;
-            q_x_eff = q_x - q_wx.transpose() * t_w;
-            // w 的闭环响应（前馈部分在 QP 求解后补 k 项）：δw =
-            // −W⁻¹(Q_w+Q_wu·δu+Q_wx·δx)，δu=k+K·δx
-            virtual_feedforward_[k] = -t_w;
-            virtual_gain_[k] = -t_x;
-        }
-        // 盒约束 QP（H 已含正则化）：回推顺序上一步的钳制集热启动，
-        // 分解每步必然重做
+        const auto limits = ControlLimits(config_);
         BoxQpSolver<>::Problem problem;
+        problem.hessian = q_uu;
+        problem.gradient = q_u;
+        problem.lower = -limits - controls_[k];
+        problem.upper = limits - controls_[k];
+        q_x_[k] = q_x;
+        q_u_[k] = q_u;
+        q_uu_[k] = q_uu;
+        const iLQRControl projected =
+            (-q_u).cwiseMax(problem.lower).cwiseMin(problem.upper);
+        max_qu_norm_ = std::max(max_qu_norm_, projected.cwiseAbs().maxCoeff());
         if constexpr (UseVirtualControl) {
-            problem.hessian = q_uu_eff;
-            problem.gradient = q_u_eff;
-        } else {
-            problem.hessian = q_uu;
-            problem.gradient = q_u;
+            auto& policy = defect_policy_[k];
+            policy.length = defects_[k + 1].norm();
+            policy.cap = policy.length > config_.inner_convergence_defect_tol
+                             ? config_.inner_virtual_control_retention * policy.length
+                             : 0.0;
+            if (policy.cap > 0.0) {
+                if (!this->solveJointStep(k, z, q_xx, q_ux, problem,
+                                          value_hessian, value_gradient)) {
+                    return false;
+                }
+                continue;
+            }
         }
-        problem.lower =
-            iLQRControl(-config_.inner_jerk_max, -config_.inner_steer_accel_max) -
-            controls_[k];
-        problem.upper = iLQRControl(config_.inner_jerk_max, config_.inner_steer_accel_max) -
-                        controls_[k];
         problem.initial = feedforward_[k];
         if (k + 1 < num_steps_) {
             problem.warm_start = true;
@@ -497,60 +599,21 @@ bool MsIlqrSolverT<UseVirtualControl>::backwardPass() {
         }
         qp_factorization_count_ += qp_result.factorizations;
         feedforward_[k] = qp_result.x;
-        if constexpr (UseVirtualControl) {
-            gain_K_[k] =
-                -BoxQpSolver<>::SolveFreeExpanded(qp_result, q_ux_eff);
-        } else {
-            gain_K_[k] =
-                -BoxQpSolver<>::SolveFreeExpanded(qp_result, q_ux);
-        }
+        gain_K_[k] = FeedbackGain(qp_result, q_ux);
         clamped_[k] = qp_result.clamped;
-        q_x_[k] = q_x;
-        q_u_[k] = q_u;
-        q_uu_[k] = q_uu;
-        if constexpr (UseVirtualControl) {
-            // w 前馈补 QP 项：w_ff = −W⁻¹(Q_w + Q_wu·k)
-            virtual_feedforward_[k].noalias() -= t_u * feedforward_[k];
-            // w 增益补 QP 项：K_w = −W⁻¹(Q_wu·K + Q_wx)
-            virtual_gain_[k].noalias() -= t_u * gain_K_[k];
-        }
-        // 价值回传（K/δũ 形式：任意活动集下均良定义，Q_uu 取含正则化版本；
-        // 增广路径消费 Schur 消元后的有效量，保证价值函数含 w 的影响）
-        iLQRStateHessian next_hessian;
-        iLQRState next_gradient;
-        if constexpr (UseVirtualControl) {
-            next_hessian =
-                q_xx_eff + gain_K_[k].transpose() * q_uu_eff * gain_K_[k] +
-                gain_K_[k].transpose() * q_ux_eff +
-                q_ux_eff.transpose() * gain_K_[k];
-            next_hessian = 0.5 * (next_hessian + next_hessian.transpose());
-            next_gradient =
-                q_x_eff + gain_K_[k].transpose() * q_uu_eff * feedforward_[k] +
-                gain_K_[k].transpose() * q_u_eff +
-                q_ux_eff.transpose() * feedforward_[k];
-            dv1_ += feedforward_[k].dot(q_u_eff);
-            dv2_ +=
-                (feedforward_[k].transpose() * q_uu_eff * feedforward_[k])
-                    .value();
-            max_qu_norm_ =
-                std::max(max_qu_norm_, q_u_eff.cwiseAbs().maxCoeff());
-        } else {
-            next_hessian =
-                q_xx + gain_K_[k].transpose() * q_uu * gain_K_[k] +
-                gain_K_[k].transpose() * q_ux + q_ux.transpose() * gain_K_[k];
-            next_hessian = 0.5 * (next_hessian + next_hessian.transpose());
-            next_gradient =
-                q_x + gain_K_[k].transpose() * q_uu * feedforward_[k] +
-                gain_K_[k].transpose() * q_u + q_ux.transpose() * feedforward_[k];
-            dv1_ += feedforward_[k].dot(q_u);
-            dv2_ +=
-                (feedforward_[k].transpose() * q_uu * feedforward_[k]).value();
-            max_qu_norm_ = std::max(max_qu_norm_, q_u.cwiseAbs().maxCoeff());
-        }
-        value_S_[k] = next_hessian;
-        value_s_[k] = next_gradient;
-        value_hessian = next_hessian;
-        value_gradient = next_gradient;
+        // 无剩余缺陷自由度时按原二维策略回代。
+        const auto& gain = gain_K_[k];
+        const auto& step = feedforward_[k];
+        const iLQRStateHessian next_hessian =
+            q_xx + gain.transpose() * q_uu * gain +
+            gain.transpose() * q_ux + q_ux.transpose() * gain;
+        value_hessian = 0.5 * (next_hessian + next_hessian.transpose());
+        value_gradient = q_x + gain.transpose() * q_uu * step +
+                         gain.transpose() * q_u + q_ux.transpose() * step;
+        value_S_[k] = value_hessian;
+        value_s_[k] = value_gradient;
+        dv1_ += step.dot(q_u);
+        dv2_ += step.dot(q_uu * step);
     }
     has_clamped_history_ = true;
     return true;
@@ -563,16 +626,35 @@ void MsIlqrSolverT<UseVirtualControl>::linearRollout() {
     dx_lin_[0].setZero();
     ec1_ = 0.0;
     ec2_ = 0.0;
-    // α=1 的线性化方向传播：δu^l = δũ + K·δx^l，δx^l⁺ = A·δx^l + B·δu^l + d'
-    // （打靶节点缺陷项进入方向；非打靶节点 d 恒为零）
+    gap_linear_ = 0.0;
+    gap_quadratic_ = 0.0;
+    const auto limits = ControlLimits(config_);
+    // 打靶修正和剩余虚拟控制同时进入全步线性方向。
     for (std::size_t k = 0; k < num_steps_; ++k) {
         du_lin_[k] = feedforward_[k] + gain_K_[k] * dx_lin_[k];
+        // 取投影在步长零处的右导数，仅屏蔽边界上的外向分量。
+        for (int j = 0; j < ILQR_CONTROL_DIM; ++j) {
+            if ((controls_[k](j) >= limits(j) && du_lin_[k](j) > 0.0) ||
+                (controls_[k](j) <= -limits(j) && du_lin_[k](j) < 0.0)) {
+                du_lin_[k](j) = 0.0;
+            }
+        }
         dx_lin_[k + 1] =
             jac_A_[k] * dx_lin_[k] + jac_B_[k] * du_lin_[k] + defects_[k + 1];
         if constexpr (UseVirtualControl) {
-            iLQRState dw = virtual_feedforward_[k] + virtual_gain_[k] * dx_lin_[k];
-            dw_lin_[k] = dw;
-            dx_lin_[k + 1] += dw;
+            const auto& policy = defect_policy_[k];
+            const double retained = policy.cap > 0.0
+                                        ? policy.retained(1.0, dx_lin_[k])
+                                        : 0.0;
+            if (policy.cap > 0.0) {
+                dx_lin_[k + 1] += policy.axis * retained;
+            }
+            const double change = retained - policy.length;
+            const double weight = config_.inner_virtual_control_weight * step_dt_[k];
+            ec1_ += weight * policy.length * change;
+            ec2_ += weight * change * change;
+            gap_linear_ += 2.0 * policy.length * change;
+            gap_quadratic_ += change * change;
         }
         const auto& stage = stages[k];
         ec1_ += stage.lx.dot(dx_lin_[k]) + stage.lu.dot(du_lin_[k]);
@@ -580,13 +662,6 @@ void MsIlqrSolverT<UseVirtualControl>::linearRollout() {
             (dx_lin_[k].transpose() * stage.lxx * dx_lin_[k]).value() +
             (2.0 * du_lin_[k].transpose() * stage.lux * dx_lin_[k]).value() +
             (du_lin_[k].transpose() * stage.luu * du_lin_[k]).value();
-        // 虚拟控制软代价对 EC 的闭式贡献（名义 w 的一阶/二阶项）
-        if constexpr (UseVirtualControl) {
-            const double w_weight_dt =
-                config_.inner_virtual_control_weight * step_dt_[k];
-            ec1_ += w_weight_dt * virtual_controls_[k].dot(dw_lin_[k]);
-            ec2_ += w_weight_dt * dw_lin_[k].squaredNorm();
-        }
     }
     const auto& terminal = stages[num_steps_];
     ec1_ += terminal.lx.dot(dx_lin_[num_steps_]);
@@ -597,6 +672,9 @@ void MsIlqrSolverT<UseVirtualControl>::linearRollout() {
 
 template <bool UseVirtualControl>
 bool MsIlqrSolverT<UseVirtualControl>::convergenceAllowed() const {
+    if constexpr (UseVirtualControl) {
+        return defect_norm_ == 0.0;
+    }
     double defect_inf = 0.0;
     for (const auto& defect : defects_) {
         defect_inf = std::max(defect_inf, defect.cwiseAbs().maxCoeff());
@@ -612,25 +690,38 @@ double MsIlqrSolverT<UseVirtualControl>::nonlinearRollout(double alpha,
                                       double merit_reject_threshold) {
     ++nonlinear_rollout_count_;
     cand_states_[0] = states_[0];
-    // 控制闭环更新 + 段内真实积分；打靶节点带缺陷缩放项（非打靶节点
-    // d 恒为零，退化为纯动力学积分）
+    const auto limits = ControlLimits(config_);
+    // 投影物理控制后积分，再加入有界的剩余缺陷。
     for (std::size_t k = 0; k < num_steps_; ++k) {
-        cand_controls_[k] = controls_[k] + alpha * feedforward_[k] +
-                            gain_K_[k] * (cand_states_[k] - states_[k]);
+        // 反馈可能跨出局部活动集，先投影实际控制再积分和评价。
+        const iLQRControl trial = controls_[k] + alpha * feedforward_[k] +
+                                  gain_K_[k] * (cand_states_[k] - states_[k]);
+        if (!trial.allFinite()) {
+            return std::numeric_limits<double>::infinity();
+        }
+        cand_controls_[k] = trial.cwiseMax(-limits).cwiseMin(limits);
         cand_states_[k + 1] =
             dynamics_->step(cand_states_[k], cand_controls_[k], step_dt_[k]) +
             (alpha - 1.0) * defects_[k + 1];
         if constexpr (UseVirtualControl) {
-            const iLQRState cand_w =
-                virtual_controls_[k] + alpha * virtual_feedforward_[k] +
-                virtual_gain_[k] * (cand_states_[k] - states_[k]);
-            cand_virtual_controls_[k] = cand_w;
-            cand_states_[k + 1] += cand_w;
+            const auto& policy = defect_policy_[k];
+            auto& slack = cand_virtual_controls_[k];
+            slack = (alpha - 1.0) * defects_[k + 1];
+            if (policy.cap > 0.0) {
+                const double retained =
+                    policy.retained(alpha, cand_states_[k] - states_[k]);
+                const iLQRState extra = policy.axis * retained;
+                slack += extra;
+                cand_states_[k + 1] += extra;
+            }
         }
     }
-    // 新缺陷 d' = (1-α)·d̄ 精确成立（与状态更新公式逐位一致）
-    cand_defect_norm_ = (1.0 - alpha) * defect_norm_;
-    // L8.3 定义域守卫：AL 幅值约束只覆盖 v/a/δ/ω、Box-QP 只约束控制，
+    if constexpr (UseVirtualControl) {
+        cand_defect_norm_ = MsIlqrSolverT::DefectNorm(cand_virtual_controls_);
+    } else {
+        cand_defect_norm_ = (1.0 - alpha) * defect_norm_;
+    }
+    // 地图定义域守卫始终生效。
     if (config_.inner_domain_guard_margin > 0.0 &&
         cost_evaluator_->esdfConstraint() != nullptr) {
         const ESDFMap& map = cost_evaluator_->esdfConstraint()->esdfMap();
@@ -660,50 +751,52 @@ double MsIlqrSolverT<UseVirtualControl>::nonlinearRollout(double alpha,
         merit_reject_threshold - merit_mu_ * cand_defect_norm_;
     cand_eval_ = cost_evaluator_->evaluate(
         reference, cand_states_, cand_controls_, multipliers, screened_input);
-    cand_cost_ = cand_eval_.total_cost;
+    double virtual_cost = 0.0;
     if constexpr (UseVirtualControl) {
-        // 候选增广代价并入 w 软代价（与名义侧同源）
-        double w_cost = 0.0;
         for (std::size_t k = 0; k < num_steps_; ++k) {
-            w_cost += 0.5 * config_.inner_virtual_control_weight * step_dt_[k] *
-                      cand_virtual_controls_[k].squaredNorm();
+            virtual_cost += 0.5 * config_.inner_virtual_control_weight *
+                            step_dt_[k] * cand_virtual_controls_[k].squaredNorm();
         }
-        cand_cost_ += w_cost;
+    }
+    cand_cost_ = cand_eval_.total_cost + virtual_cost;
+    // 阈值折算可能有舍入差。若下界疑似可接受，补齐避障后重判。
+    if (cand_eval_.esdf_screened_out &&
+        cand_cost_ + merit_mu_ * cand_defect_norm_ <= merit_reject_threshold) {
+        screened_input.screen_cost_threshold =
+            std::numeric_limits<double>::infinity();
+        cand_eval_ = cost_evaluator_->evaluate(
+            reference, cand_states_, cand_controls_, multipliers, screened_input);
+        cand_cost_ = cand_eval_.total_cost + virtual_cost;
     }
     return cand_cost_;
 }
 
 template <bool UseVirtualControl>
-bool MsIlqrSolverT<UseVirtualControl>::lineSearch(const iLQRReference& reference,
-                              const iLQRCostMultiplierState& multipliers,
-                              const iLQRCostInput& cost_input, double merit_prev,
-                              double* accepted_alpha, double* accepted_cost) {
+bool MsIlqrSolverT<UseVirtualControl>::lineSearch(
+    const iLQRReference& reference, const iLQRCostMultiplierState& multipliers,
+    const iLQRCostInput& cost_input, double merit_prev, double* accepted_alpha,
+    double* accepted_cost) {
     double alpha = 1.0;
     for (int trial = 0; trial < config_.inner_max_backtracks; ++trial) {
-        // EC(α) 闭式量先算好，才能把 merit 接受阈值折算为代价早停
-        // 阈值传给 rollout（次序换位不改变数值：所用成员均不随试错变）
-        const double expected =
-            expectedChange(alpha) - alpha * merit_mu_ * defect_norm_;
-        const double merit_threshold =
-            merit_prev + config_.inner_armijo_gamma * expected;
-        const double cand_cost =
-            nonlinearRollout(alpha, reference, multipliers, cost_input,
-                             merit_threshold);
-        double cand_merit = cand_cost + merit_mu_ * cand_defect_norm_;
-        // 刀刃防御：筛选比较式（廉价小计 > 折算阈值）与原始 merit
-        // 比较式（代价 + µ_m·‖d‖ ≤ 阈值）在 1 ulp 边界可能分歧——
-        // 一旦出现「筛选拒绝而原始式会接受」的迹象，用全量求值重判，
-        // 保证接受/拒绝决策与未加筛选的原始实现逐位等价
-        if (cand_eval_.esdf_screened_out && cand_merit <= merit_threshold) {
-            cand_eval_ = cost_evaluator_->evaluate(
-                reference, cand_states_, cand_controls_, multipliers,
-                cost_input);
-            cand_cost_ = cand_eval_.total_cost;
-            cand_merit = cand_cost_ + merit_mu_ * cand_defect_norm_;
+        double expected = this->expectedChange(alpha) -
+                          alpha * merit_mu_ * defect_norm_;
+        if constexpr (UseVirtualControl) {
+            // 方向固定时缺陷范数平方对步长为二次式。
+            const double norm_sq = defect_norm_ * defect_norm_ +
+                alpha * (gap_linear_ + alpha * gap_quadratic_);
+            expected = this->expectedChange(alpha) +
+                       merit_mu_ * (std::sqrt(std::max(0.0, norm_sq)) - defect_norm_);
         }
-        if (std::isfinite(cand_merit) && cand_merit <= merit_threshold) {
+        // 活动集切换后预测可能为正，不能据此放行实际变差的步长。
+        const double threshold = merit_prev +
+            config_.inner_armijo_gamma * std::min(expected, 0.0);
+        const double cost = this->nonlinearRollout(
+            alpha, reference, multipliers, cost_input, threshold);
+        const double merit = cost + merit_mu_ * cand_defect_norm_;
+        if (std::isfinite(merit) && merit <= threshold &&
+            (expected <= 0.0 || merit < merit_prev)) {
             *accepted_alpha = alpha;
-            *accepted_cost = cand_cost_;
+            *accepted_cost = cost;
             return true;
         }
         alpha *= config_.inner_backtrack_beta;
@@ -715,46 +808,28 @@ template <bool UseVirtualControl>
 bool MsIlqrSolverT<UseVirtualControl>::tryReuseGains(
     const iLQRReference& reference, const iLQRCostMultiplierState& multipliers,
     const iLQRCostInput& cost_input) {
-    // B1 熔断：连续拒绝达阈值后本次 solve 内不再尝试复用（把 B1 下界锁
-    // 死在关闭表现，最坏多付 ≤limit 次失败 rollout，绝不更慢；见 §4.11.2）
     if (config_.inner_gain_reuse_reject_limit > 0 &&
         gain_reuse_consecutive_rejections_ >=
             config_.inner_gain_reuse_reject_limit) {
         return false;
     }
-    ++gain_reuse_attempts_;
-    // 与 lineSearch 的 α=1 分支判据形式同构（量值近似：ρ_reg 已被上轮
-    // decreaseReg 缩小、EC 是上一名义点的陈旧量、被钳制控制的 K 行可能
-    // 不再对应当前活动集）：旧 EC(1) 折算 Armijo 阈值，非线性滚动 +
-    // merit 接受判据形式相同；被拒即返回（候选丢弃、由调用方回退全 BP，
-    // 与关闭路径逐位一致）
-    const double merit_prev = total_cost_ + merit_mu_ * defect_norm_;
-    const double expected =
-        expectedChange(1.0) - merit_mu_ * defect_norm_;
-    // 守卫：expected ≥ 0 时阈值不低于当前 merit，接受只会使 merit 不降
-    // 反升（MS-iLQR 的 EC 含缺陷项且是陈旧量，expected<0 无硬保证）；
-    // 此守卫保证复用只发生在「存在预期下降」时，杜绝接受更差候选
-    if (!(expected < 0.0)) {
-        ++gain_reuse_rejected_;
-        ++gain_reuse_consecutive_rejections_;
+    if (UseVirtualControl && defect_norm_ != 0.0) {
         return false;
     }
-    const double merit_threshold =
-        merit_prev + config_.inner_armijo_gamma * expected;
-    const double cand_cost =
-        nonlinearRollout(1.0, reference, multipliers, cost_input,
-                         merit_threshold);
-    double cand_merit = cand_cost + merit_mu_ * cand_defect_norm_;
-    if (cand_eval_.esdf_screened_out && cand_merit <= merit_threshold) {
-        cand_eval_ = cost_evaluator_->evaluate(
-            reference, cand_states_, cand_controls_, multipliers, cost_input);
-        cand_cost_ = cand_eval_.total_cost;
-        cand_merit = cand_cost_ + merit_mu_ * cand_defect_norm_;
-    }
-    if (std::isfinite(cand_merit) && cand_merit <= merit_threshold) {
-        ++gain_reuse_accepted_;
-        gain_reuse_consecutive_rejections_ = 0;
-        return true;
+    ++gain_reuse_attempts_;
+    // 复用旧预测只试全步，失败后恢复常规回推。
+    const double expected = this->expectedChange(1.0) - merit_mu_ * defect_norm_;
+    if (expected < 0.0) {
+        const double threshold = total_cost_ + merit_mu_ * defect_norm_ +
+                                 config_.inner_armijo_gamma * expected;
+        const double cost = this->nonlinearRollout(
+            1.0, reference, multipliers, cost_input, threshold);
+        // 联合分支只复用已闭合轨迹上的策略。
+        if (std::isfinite(cost) && cost <= threshold) {
+            ++gain_reuse_accepted_;
+            gain_reuse_consecutive_rejections_ = 0;
+            return true;
+        }
     }
     ++gain_reuse_rejected_;
     ++gain_reuse_consecutive_rejections_;
@@ -765,15 +840,26 @@ template <bool UseVirtualControl>
 void MsIlqrSolverT<UseVirtualControl>::acceptCandidate(double alpha) {
     for (std::size_t i = 0; i <= num_steps_; ++i) {
         states_[i] = cand_states_[i];
-        defects_[i] *= (1.0 - alpha);
+        if constexpr (UseVirtualControl) {
+            if (i != 0) {
+                defects_[i] = -cand_virtual_controls_[i - 1];
+                is_shooting_[i] = !defects_[i].isZero(0.0);
+            }
+        } else {
+            defects_[i] *= (1.0 - alpha);
+        }
     }
     for (std::size_t k = 0; k < num_steps_; ++k) {
         controls_[k] = cand_controls_[k];
     }
     if constexpr (UseVirtualControl) {
-        virtual_controls_ = cand_virtual_controls_;
+        if (cand_defect_norm_ == 0.0) {
+            virtual_controls_.clear();
+        } else {
+            virtual_controls_ = cand_virtual_controls_;
+        }
     }
-    defect_norm_ = DefectNorm(defects_);
+    defect_norm_ = MsIlqrSolverT::DefectNorm(defects_);
     // 候选代价求值结果直接移入名义缓存，本轮无需重复全轨迹求值
     cost_eval_ = std::move(cand_eval_);
     total_cost_ = cand_cost_;
@@ -815,6 +901,8 @@ iLQRAlignedVec<iLQRState> MsIlqrSolverT<UseVirtualControl>::computeVirtualContro
             dynamics_->step(initial_states[k], initial_controls[k],
                             reference.stepDt(k));
         w.push_back(initial_states[k + 1] - integral);
+        double& heading = w.back()(ILQR_IDX_THETA);
+        heading = WrapAngle(heading);
     }
     return w;
 }

@@ -12,6 +12,33 @@
 #include "../../vehicle/vehicle_params.h"
 
 namespace apa_post_processor {
+// 仅供首遍已有合格解时使用，保留原有运动学模型与物理限值。
+struct iLQRRefinementConfig {
+    // 局部弦线的单侧时间半径，单位秒。
+    double window_seconds{3.6};
+    // 局部弦线位置跟踪初始权重。
+    double weight_position{1.5};
+    // 原网格航向跟踪权重。
+    double weight_heading{1.0};
+    // 纵向跃度代价倍率。
+    double jerk_scale{4.0};
+    // 前轮转角加速度代价倍率。
+    double steer_accel_scale{10.0};
+    // 以栅格边长为单位的附加避障距离。
+    double margin_cells{1.0};
+    // 安全距离代价倍率。
+    double safety_scale{20.0};
+    // 舒适距离代价倍率。
+    double comfort_scale{2.0};
+    // 热启动时终端约束的首轮罚权。
+    double terminal_mu{5000.0};
+    // 幅值与换挡门控的初始罚权。
+    double constraint_mu{10000.0};
+    // 额外增广拉格朗日外层上限，零表示跳过。
+    int max_outer_iterations{2};
+    // 每轮额外求解的内层上限，零表示跳过。
+    int max_inner_iterations{8};
+};
 // iLQR配置
 struct iLQRConfig : public Config {
     // ===== 参考构建（iLQRReferenceBuilder）=====
@@ -105,10 +132,14 @@ struct iLQRConfig : public Config {
     double inner_merit_mu_max{1e9};
     // 定义域守卫外扩 margin (m)，0=关闭
     double inner_domain_guard_margin{2.0};
-    // 虚拟控制增广（默认关闭）
+    // 在打靶缺陷的方向上联合优化有界虚拟控制。
     bool inner_use_virtual_control{false};
-    // 虚拟控制软代价权重 R_inf
-    double inner_virtual_control_weight{1e4};
+    // 单位时间内的固定缺陷二次罚权。
+    double inner_virtual_control_weight{1000.0};
+    // 全步后允许保留的缺陷比例上限，零表示直接闭合。
+    double inner_virtual_control_retention{0.075};
+    // 联合模式按初始运行代价曲率标定阻尼，零表示沿用固定初值。
+    double inner_defect_damping_scale{4.0};
     // 旧增益复用连续次数上限（0=关闭，默认 1=开启：连续复用 1 次后强制
     // BP 刷新）
     int inner_gain_reuse_consecutive_limit{1};
@@ -181,6 +212,8 @@ struct iLQRConfig : public Config {
     // ===== 后处理与阶段二门控精化（iLQRPostStage）=====
     // 符号游程滞回 (m/s)
     double post_epsilon_v{0.02};
+    // 比较局部平滑伸缩与全局匀速伸缩，关闭时只用后者。
+    bool post_adaptive_clock{true};
     // 修剪剔除弧长阈值 (m)
     double post_prune_min_arc_length{0.05};
     // 修剪 PIVOT 朝向变化阈值 (rad)
@@ -201,9 +234,9 @@ struct iLQRConfig : public Config {
     double post_dwell_omega_tol{0.55};
     // v/a 绝对容差（合法性门）
     double post_amplitude_check_tol{0.05};
-    // δ/ω 相对容差（合法性门）
+    // 仅限求解网格的角速率容差，交付轨迹无相对豁免。
     double post_amplitude_check_rel_tol{0.021};
-    // j/η 盒过冲探针（记录不否决）
+    // 兼容旧版配置读取，不能放宽控制交付门。
     double post_control_overshoot_tol{0.3};
     // 阶段二跟踪权重地板
     double post_stage_two_min_tracking_weight{0.0};
@@ -212,10 +245,10 @@ struct iLQRConfig : public Config {
     // 轨迹合法性校验配置（util 层共享类型，保持嵌套）
     TrajectoryValidationConfig validation{};
 
-    // ===== 双候选编排 =====
-    // 开启后同一输入跑两遍完整 iLQR，第二遍退火率改为0.999 (近似不退火) 进行精修，
-    // 在某些场景中可以得到更短的路径但代价是在所有场景中增加计算时间
+    // 首遍成功后热启动同级精修，失败时才尝试慢退火救援。
     bool dual_candidate_select{false};
+    // 额外精修预算和代价只作用于候选副本。
+    iLQRRefinementConfig refinement{};
 
     // 默认构造：固定 merit μ₀=100（自适应规则已证伪）、内层判据收紧到
     // 1e-9（防大 μ 量级误判）、校验航向容差 1.5°，随后同步幅值边界
