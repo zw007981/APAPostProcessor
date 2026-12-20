@@ -1,268 +1,307 @@
-# 基于MINCO_THETA_S的APA模块后处理方法
+# MINCO_THETA_S 自动泊车轨迹优化原理
 
-<!-- TOC tocDepth:2..3 chapterDepth:2..6 -->
+给定起终位姿、行驶方向序列和静态障碍物，求一条满足自行车运动学的泊车轨迹。用车身航向 $\theta(t)$ 和有符号纵向位移 $s(t)$ 描述运动，由两者积分恢复后轴位置。
 
-- [基于MINCO_THETA_S的APA模块后处理方法](#基于minco_theta_s的apa模块后处理方法)
-  - [1. 原论文理论框架](#1-原论文理论框架)
-    - [1.1. 1 轨迹参数化：运动状态空间 ($\\theta-s$)](#11-1-轨迹参数化运动状态空间-theta-s)
-    - [1.2. 2 初始映射与 MINCO 降维矩阵](#12-2-初始映射与-minco-降维矩阵)
-    - [1.3. 3 软化约束与基础代价目标](#13-3-软化约束与基础代价目标)
-    - [1.4. 4 ALM 精确时空优化](#14-4-alm-精确时空优化)
-  - [2. 自行车模型下的自动泊车 (APA) 轨迹后处理方法](#2-自行车模型下的自动泊车-apa-轨迹后处理方法)
-    - [2.1. 1 前端混合 A\* 路径解析与智能分段](#21-1-前端混合-a-路径解析与智能分段)
-    - [2.2. 2 自行车模型在 $\\theta-s$ 空间的无奇异映射](#22-2-自行车模型在-theta-s-空间的无奇异映射)
-    - [2.3. 3 泊车专属防奇异物理硬约束与优化目标](#23-3-泊车专属防奇异物理硬约束与优化目标)
-    - [2.4. 4 空心边界 ESDF 碰撞检测与双重安全机制](#24-4-空心边界-esdf-碰撞检测与双重安全机制)
-    - [2.5. 5 APA 终点对齐与 MINCO_THETA_S 双层时空优化](#25-5-apa-终点对齐与-minco_theta_s-双层时空优化)
-    - [2.6. 6 机动融化机制：全局联动、时间坍缩防护与拓扑修剪](#26-6-机动融化机制全局联动时间坍缩防护与拓扑修剪)
-      - [2.6.1. 1 融化的动力来源：跃度与时间惩罚](#261-1-融化的动力来源跃度与时间惩罚)
-      - [2.6.2. 2 时间坍缩奇异性与两层数值防护](#262-2-时间坍缩奇异性与两层数值防护)
-      - [2.6.3. 3 硬修剪：复用拓扑清洗后处理](#263-3-硬修剪复用拓扑清洗后处理)
+以换向停车点为界，将轨迹划分为若干方向固定的行驶块。块内用同一组基函数构造 $\dot s$ 和 $\dot\theta$，使行驶方向和曲率上界直接由参数保证。各块共享换向位姿，联合优化路程和转向，再按速度、加速度与转角速率确定行驶和停驻时间。
 
-<!-- /TOC -->
+<a id="bicycle"></a>
 
-## 1. 原论文理论框架
+## 1. 自行车运动学
 
-原论文提出了一种通用的时空轨迹优化框架，解决传统笛卡尔空间在面对机器人非完整性约束时极易产生的奇异性问题。
+设后轴中心的位置为 $p=(x,y)^\top$，轴距为 $L$，前轮转角为 $\delta$。定义车头方向及其左法向
 
-> Mengke Zhang, Nanhe Chen, Hu Wang, Jianxiong Qiu, Zhichao Han, Qiuyu Ren, Chao Xu, Fei Gao, Yanjun Cao. *Universal Trajectory Optimization Framework for Differential Drive Robot Class*. arXiv:2409.07924
+$$
+e(\theta)=\begin{bmatrix}\cos\theta\\ \sin\theta\end{bmatrix},
+\qquad
+n(\theta)=e'(\theta)=\begin{bmatrix}-\sin\theta\\ \cos\theta\end{bmatrix}.
+$$
 
-### 1.1. 1 轨迹参数化：运动状态空间 ($\theta-s$)
+无侧滑时，后轴速度沿车身纵轴。记纵向速度为 $v$，偏航角速度为 $r$，则
 
-原论文的一个核心方法是在运动状态（Motion States）空间中构建轨迹。将第 $i$ 段轨迹的朝向角 $\theta_i$ 和弧长 $s_i$ 建模为时间 $t$ 的 5 阶多项式（$h=3$）：
+$$
+v=\dot s,\qquad
+\dot p=v\,e(\theta),\qquad
+r=\dot\theta=\frac{v}{L}\tan\delta .
+$$
 
-$$\theta_i(t) = \beta^T(t)c_{\theta,i}$$
+前进时 $v>0$，倒车时 $v<0$。有符号位移与实际路程分别为
 
-$$s_i(t) = \beta^T(t)c_{s,i}$$
+$$
+s(t)-s(0)=\int_0^t v(\tau)\,d\tau,\qquad
+\ell(t)=\int_0^t |v(\tau)|\,d\tau .
+$$
 
-其中 $\beta(t) = [1, t, t^2, t^3, t^4, t^5]^T$。线速度与角速度直接由一阶导数得到：$v_x = \dot{s}, \omega = \dot{\theta}$。
+例如前进 3 m 再倒车 2 m，$s$ 净增 1 m，路程为 5 m。换向后同一个 $s$ 值可能对应不同的位姿，因此全程以时间为自变量。
 
-注：$h=3$ 表示以三阶导数（跃度/jerk）为最小化对象，按 MINCO 理论最小可行多项式阶数为 $2h-1=5$，故上式取 5 阶（6 个系数）多项式——二者是同一设定的两种表述，并非两个独立约定。此外，$s_i(t)$ 是车体坐标系下纵向位移的时间积分，允许 $\dot{s}<0$（倒车/换挡），只有在无侧滑假设下它才严格等于世界系欧氏弧长；引入下文侧滑量 $x_{Iv}$ 后，真实路径曲率与 $\dot\theta$ 的积分不再完全重合，这一区别在第二章自行车模型（无侧滑）中会重新严格成立。
+在 $v\ne 0$ 且 $|\delta|<\pi/2$ 时，令 $a=\dot v$、$\alpha=\dot r$，由链式法则得到
 
-为了还原世界坐标并兼容差速履带车的侧滑现象（引入 ICR 瞬时旋转中心，侧滑偏置为 $x_{Iv}$），位置坐标通过数值积分得到：
+$$
+\kappa=\frac{d\theta}{ds}=\frac{r}{v},\qquad
+\delta=\arctan(L\kappa),\qquad
+\omega=\dot\delta=\frac{L(\alpha v-ra)}{v^2+L^2r^2}.
+$$
 
-$$x(t) = \int_0^t [\dot{s}(\tau)\cos\theta(\tau) + x_{Iv}\dot{\theta}(\tau)\sin\theta(\tau)] d\tau + x_0$$
+倒车时仍用带符号的 $v$。若改用实际路程求导，则 $d\theta/d\ell=r/|v|$，倒车时与转向曲率 $\kappa$ 异号。
 
-$$y(t) = \int_0^t [\dot{s}(\tau)\sin\theta(\tau) - x_{Iv}\dot{\theta}(\tau)\cos\theta(\tau)] d\tau + y_0$$
+<a id="minco"></a>
 
-工程上利用辛普森法则（Simpson's rule）高精度逼近此积分。该积分的误差有明确解析上界：若把积分区间 $[a,b]$ 等分为 $n$ 个子区间，辛普森法则的最大误差为
+## 2. MINCO 最小跃度插值
 
-$$e_{max} = \frac{(b-a)^5}{180 n^4}\max_x|f^{(4)}(x)|$$
+### 2.1 为什么是五次多项式
 
-由于被积函数（$\dot s\cos\theta+x_{Iv}\dot\theta\sin\theta$ 等）在多项式轨迹上高阶连续可导，该误差随 $n^{-4}$ 快速衰减，工程上可通过增大每段的采样区间数 $n$ 换取足够的积分精度，且额外计算量随 $n$ 线性增长，代价可控。
+考虑一个行驶块，将它划分为 $M$ 片，节点时刻为 $t_0<\cdots<t_M$。对 $q\in\{\theta,s\}$，给定各节点的函数值及块首、块末的一阶和二阶导数，在二阶连续可导的曲线中最小化
 
-$x_{Iv}$ 是 ICR 沿车体纵轴的偏移量，属于需要离线/在线标定的物理常数（依赖地面附着、履带张力、行驶速度等），并非优化决策变量；将其视为常数是对真实滑移特性的一阶近似，急转弯或复杂地面条件下存在误差，属于已知局限。另外，辛普森积分的梯度必须采用与代价评估完全相同的一组固定求积节点做“先离散、后求导”（discretize-then-differentiate），否则数值积分误差会与解析梯度不一致，导致 L-BFGS 搜索方向出现系统性偏差。
+$$
+J_q=\sum_{i=1}^{M}\int_{t_{i-1}}^{t_i}\bigl(q^{(3)}(t)\bigr)^2\,dt .
+$$
 
-### 1.2. 2 初始映射与 MINCO 降维矩阵
+将 $q$ 替换为 $q+\varepsilon\eta$，其中 $\eta$ 在各节点为零，在块的两端还满足 $\eta'=\eta''=0$。对一阶变分中的积分分部积分三次，
 
-前端 JPS 提供离散点序列 $\{p_g\}$。系统在 $\{p_g\}$ 上降采样提取 $M$ 段的初始期望终点 $p_{w0}$。
+$$
+\int_{t_{i-1}}^{t_i} q^{(3)}\eta^{(3)}\,dt
+=\left[q^{(3)}\eta''-q^{(4)}\eta'+q^{(5)}\eta\right]_{t_{i-1}}^{t_i}
+-\int_{t_{i-1}}^{t_i}q^{(6)}\eta\,dt .
+$$
 
-**两阶段优化流程：先粗后精。** 由于 JPS 路径不含任何运动学信息，直接采样得到的初值朝向、速度往往质量很差，若直接送入下文的 PHR-ALM 精优化容易导致轨迹初始阶段穿越障碍物或收敛困难。工程上分两步走：第一步先跑一次独立的**预处理优化** $\mathcal{J}_{pre}$，代价只包含运动学/加速度/段时长平衡约束以及逐段终点对 $p_{w0}$ 的简单二次跟踪惩罚 $\sum_i(p_f^i-p_{w0}^i)^2$，**不含**下文 1.4 节的终点 PHR-ALM 项，且收敛阈值设置得较松（追求速度而非精度），目的仅是把初始轨迹拉近前端路径、离开障碍物；第二步才在这个预处理结果的基础上，跑本章后续小节描述的完整 PHR-ALM 精优化。二者是顺序执行的两次独立 L-BFGS 求解，不可合并为一次。
+片内变分任意，故 $q^{(6)}=0$，每片至多五次。内部节点的函数值固定，故 $\eta=0$。两侧共享的 $\eta'$ 和 $\eta''$ 可独立变化，要使相邻片的边界项相消，$q^{(4)}$ 和 $q^{(3)}$ 必须连续。加上原有的连续性，得到块内 $C^4$ 插值，五阶导数允许跳变。
 
-多项式系数 $c$ 在求解器中会导致极其繁琐的连续性等式约束，系统引入 $\Sigma_{MINCO}$ 变换将其降维：
+### 2.2 如何消去多项式系数
 
-$$K(T)c = [\sigma_0^{[h-1]}, \sigma_1', 0, \dots, \sigma_{M-1}', 0, \sigma_f^{[h-1]}]^T$$
+令 $T_i=t_i-t_{i-1}$，片内归一化时间为 $\xi=(t-t_{i-1})/T_i$。将两个分量写成同一组幂基
 
-其中 $\sigma_0^{[h-1]}, \sigma_f^{[h-1]}$ 表示起点/终点从 0 阶到 $h-1$ 阶导数（位置、速度、加速度）的硬边界条件；中间的 $\sigma_m'$ 是每个内部航点唯一的自由决策变量（仅 0 阶/位置），紧随其后的 $0$ 代表该航点处 1 至 $2h-2$ 阶导数的隐式连续性约束（自然续接条件），最高阶（第 $2h-1$ 阶，即跃度）在航点处允许不连续——这是 MINCO 相比传统 minimum-snap 方法能大幅减少决策变量数的关键。
+$$
+\begin{aligned}
+\beta(\xi)&=(1,\xi,\xi^2,\xi^3,\xi^4,\xi^5)^\top,\\
+\mathbf q_i(t)&=\begin{bmatrix}\theta_i(t)\\s_i(t)\end{bmatrix}
+=C_i^\top\beta(\xi),\qquad C_i\in\mathbb R^{6\times 2},\\
+\frac{d^k \mathbf q_i}{dt^k}&=T_i^{-k} C_i^\top\beta^{(k)}(\xi).
+\end{aligned}
+$$
 
-逆矩阵 $K(T)^{-1}$ 使得所有的多项式系数瞬间映射为少量的中间控制点 $^w\sigma'$ 和各段时间 $T$；工程实现上 $K(T)$ 是分块三对角（block-tridiagonal）矩阵，**从不显式求逆**，而是用带状 LU 分解求解 $c=K(T)^{-1}b$，复杂度为 $O(M)$（$M$ 为段数），而非朴素矩阵求逆的 $O(M^3)$，这是 MINCO 方法效率的核心来源。
+节点处匹配的是对真实时间的一至四阶导数，因此各片的导数必须带上相应的时长因子。每个分量在块的两端共有 6 个边界条件，每个内部节点有左右两侧的 2 个插值条件和 4 个导数连续条件。共 $6+6(M-1)=6M$ 个方程，恰好确定 $6M$ 个系数。
 
-**终点弧长 $s_f$ 是独立于 $^w\sigma'$ 的优化变量。** 式 (11) 右端的终点边界 $\sigma_f^{[h-1]}$ 中包含终点弧长 $s_f$，但由于目标终点通常以世界系笛卡尔坐标 $(x_f,y_f)$ 给出而非弧长，优化开始前 $s_f$ 的真实取值是未知的——它本身也必须作为一个标量决策变量参与优化，与 $^w\sigma'$（内部航点）、$\tau$（重参数化时间）并列，而不能被当作固定边界条件提前钉死。由于 $s_f$ 只通过 $K(T)c=b$ 右端向量间接影响 $c$，其梯度不能直接用链式法则展开，而需要借助伴随（adjoint）技巧：设 $\partial J/\partial c$ 已求得，则
+将 $C_i$ 纵向堆叠，得到块三对角系统
 
-$$\frac{\partial J}{\partial s_f} = K(T)^{-T}\frac{\partial J}{\partial c}\, e_{(2M-1)h+1}$$
+$$
+\mathcal K(\mathbf T)C=B,\qquad
+\mathcal K(\mathbf T)\in\mathbb R^{6M\times6M},\quad
+C,B\in\mathbb R^{6M\times2}.
+$$
 
-其中 $e_i$ 是单位矩阵 $I_{2Mh}$ 的第 $i$ 列。$K(T)^{-T}$ 与前述带状 LU 分解共享同一套分解结果（转置求解复杂度同样是 $O(M)$），不需要额外构造新的矩阵分解。
+其中 $\mathbf T=(T_1,\ldots,T_M)^\top$，$B$ 的两列分别给出航向和纵向位移的边界及插值数据，共用同一矩阵分解。给定时长和节点条件后，系数由线性系统唯一确定。**最小跃度的最优性只针对这些固定条件下的插值**，节点本身还要由泊车目标决定。
 
-此外，引入段持续时间平衡约束（Segment Duration Balance），强制所有分段的耗时贴近平均值，避免某段过长导致数值积分失效：
+<a id="timed"></a>
+<a id="initialization"></a>
 
-$$\mathcal{C}_{Tlow}(T_i) = \epsilon_{low} \frac{1}{M} \sum_{m=1}^M T_m - T_i \le 0$$
+## 3. 固定方向的运动参数化
 
-$$\mathcal{C}_{Tupp}(T_i) = T_i - \epsilon_{upp} \frac{1}{M} \sum_{m=1}^M T_m \le 0$$
+### 3.1 用同一组基函数构造位移和航向
 
-以上两条约束与其余物理约束一样，均以软化惩罚形式（而非线性规划硬约束）计入总代价，具体惩罚函数形式见 1.3 节。另外，由于 $T_i>0$ 是硬性要求，而 L-BFGS 是无约束求解器，需要对时间变量做正定化重参数化，真正参与无约束优化的是 $\tau_i\in\mathbb{R}$。工程上采用分段光滑双射：
+设行驶块起点为 $(p_0,\theta_0,s_0)$，方向为 $\sigma\in\{+1,-1\}$，路程为 $D>0$。令块内各片时长均为 $h$，引入块内坐标 $u=(t-t_0)/h\in[0,M]$，每片对应一个单位区间。对 $s,\theta,\delta$，撇号表示对 $u$ 求导，点表示对真实时间求导。
 
-$$\tau_i = \begin{cases} \sqrt{2T_i-1}-1 & T_i>1 \\ 1-\sqrt{2/T_i-1} & T_i\le1 \end{cases}$$
+在 $[0,M]$ 上取四次 B 样条基。内部整数节点的重数为 1，两端节点的重数为 5，共有 $M+4$ 个基函数。将首尾各两个基函数的系数置零，使速度及其一阶导数在两端为零。记其余 $M$ 个基函数为 $B_i(u)$，给定正权重 $w_i$，定义归一化原函数
 
-（该双射在 $T_i=1$ 处一阶连续可导，且相比单纯 $T_i=e^{\tau_i}$ 指数映射在 $T_i$ 较大时增长更缓、数值上更不容易溢出）。需要特别说明：2.6.2 节针对“机动融化”场景引入的 $T_i=e^{\tau_i}+T_{min}$ 是**本文档针对时间坍缩问题追加的工程变体**，与此处的分段双射是两种可独立使用的重参数化方案（前者服务于“防止 $T_i\to0$ 定义域失效”，后者是通用的正定化手段），实现时需要明确选择其中一种并保持全文档一致，不应混用。这也是 1.4 节“内层用 L-BFGS 优化 $^w\sigma'$、$\tau$ 和 $s_f$”这一说法能够成立的前提。
+$$
+A_i(u)=\frac{w_i\int_0^u B_i(\zeta)\,d\zeta}
+{\sum_{j=1}^M w_j\int_0^M B_j(\zeta)\,d\zeta},
+\qquad P(u)=\sum_{i=1}^M A_i(u).
+$$
 
-### 1.3. 3 软化约束与基础代价目标
+由基函数的非负性和支撑区间可知，$P(0)=0$、$P(M)=1$，且开区间内 $P'(u)>0$。取 $\kappa_{\max}=\tan(\delta_{\max})/L$，用无量纲系数 $z_i\in[-1,1]$ 控制转向，
 
-所有物理边界（速度、加速度限制）和 ESDF 安全距离均转化为惩罚函数 $I_d(c, T)$。差速车的耦合速度极限表达为 $\omega_{max}(v_x) = \frac{v_M - \vert{}v_x\vert{}}{v_M} \omega_M$，其本质是左右轮速各自不超限的菱形（L1）约束 $\frac{|v_x|}{v_M}+\frac{|\omega|}{\omega_M}\le 1$ 在固定 $v_x$ 时的切片表达。
+$$
+\begin{aligned}
+s(u)&=s_0+\sigma D P(u),\\
+\theta(u)&=\theta_0+\sigma D\kappa_{\max}\sum_{i=1}^M z_i A_i(u).
+\end{aligned}
+$$
 
-惩罚函数 $I_d$ 通常取光滑外点罚（如三次/五次光滑化的 $\max(0,\cdot)^3$），保证二阶可导以配合 L-BFGS；且约束是在轨迹上**有限个离散时间采样点**上检查，而非连续意义上处处满足，采样过稀会有“采样间隙约束违反”的风险，需要足够密的采样或额外安全裕度弥补。
+四次基函数在块内为 $C^3$，积分后得到 $C^4$ 的分片五次曲线，两端满足 $\dot s=\ddot s=\dot\theta=\ddot\theta=0$。以整数节点处的 $(\theta,s)$ 为插值数据，这条曲线就满足第 2 节的全部条件。由解的唯一性，MINCO 重建得到的正是这条曲线。
 
-轨迹的基础平滑目标为极小化 $h$ 阶导数（跃度）与时间正则化：
+### 3.2 行驶方向与曲率上界
 
-$$\mathcal{J}_0 = \int_0^{T_s} \sigma^{(h)}(t)^T W \sigma^{(h)}(t) dt + \epsilon_T T_s$$
+对上式求导，得
 
-需要注意：该积分对多项式而言存在**闭式解**（是关于系数 $c$ 或等价关于 $T$ 的二次型，能量矩阵可解析算出），无需数值求积——这与 1.1 节世界坐标积分（因含 $\cos\theta,\sin\theta$ 非线性项而必须走辛普森数值积分）形成对比，二者不可混同。
+$$
+v=\frac{\sigma D}{h}P'(u),\qquad
+\kappa(u)=\frac{\theta'(u)}{s'(u)}
+=\kappa_{\max}\sum_{i=1}^M \lambda_i(u)z_i,\qquad
+\lambda_i(u)=\frac{A_i'(u)}{P'(u)} .
+$$
 
-### 1.4. 4 ALM 精确时空优化
+开区间内，$v$ 的符号恒为 $\sigma$。又因为 $\lambda_i\ge0$ 且 $\sum_i\lambda_i=1$，曲率是各 $\kappa_{\max}z_i$ 的凸组合，故
 
-$\theta,s$ 的边界值在 1.2 节的 $K(T)c=b$ 中是**线性硬边界条件**（$\sigma_0^{[h-1]},\sigma_f^{[h-1]}$ 直接指定），可以精确满足；但世界系终点 $x(T_s),y(T_s)$ 是对 $\cos\theta,\sin\theta$ 做非线性数值积分得到的**非线性泛函**，无法在 MINCO 的线性降维阶段被直接钉死。因此终点位置误差无法通过简单加大权重（软惩罚）彻底消除，必须引入增广拉格朗日方法（PHR-ALM）做外层精确收紧：
+$$
+|\kappa(u)|\le\kappa_{\max},\qquad |\delta(u)|\le\delta_{\max}.
+$$
 
-$$\mathcal{J}_\rho = \mathcal{J}_s' + \sum_{t=x,y} \frac{\rho}{2} \left\Vert{} \mathcal{C}_{f_t} + \frac{\lambda_t}{\rho} \right\Vert{}^2$$
+若所有 $z_i$ 都等于常数 $z$，则 $\theta-\theta_0=\kappa_{\max}z(s-s_0)$。取 $z=0$ 得直线，取非零值则得到定曲率圆弧。此时改变 $\sigma$，车速和偏航角速度同时变号，前轮转角保持不变。
 
-其中 $\mathcal{J}_s'$ 即 1.3 节基础平滑目标 $\mathcal{J}_0$ 与全部不等式软约束惩罚 $\sum I_d$ 之和；终点朝向 $\theta_f$ 作为 $\sigma_f^{[h-1]}$ 的一部分是硬边界条件、直接精确满足，不参与本节的 ALM 项（仅 $x,y$ 需要）。
+<a id="obstacles"></a>
 
-- **内层循环**：固定乘子 $\lambda$ 和权重 $\rho$，用 L-BFGS 无约束求解器优化 $^w\sigma'$、$\tau$（1.2 节重参数化后的时间变量）以及**终点弧长 $s_f$**（1.2 节已说明其为独立自由变量，梯度经 $K(T)^{-T}$ 伴随技巧求得），并从上一轮外层迭代的解热启动（warm start），以保证求解效率。
+## 4. 多块联合优化
 
-- **外层循环**：依据当前积分终点误差 $\mathcal{C}_{f}$，更新 $\lambda^{k+1} = \lambda^k + \rho^k \mathcal{C}_{f}$；原论文中 $\rho^{k+1} = \min[(1+\varrho)\rho^k, \rho_{max}]$ 是**每轮外层迭代无条件递增**的（不含任何门控条件）。本文档在此基础上追加了一条工程加固——充分下降判据：只有当 $\Vert\mathcal{C}_f^k\Vert$ 相对上一轮未充分减小（如 $>\kappa\Vert\mathcal{C}_f^{k-1}\Vert$，$\kappa<1$）时才提升 $\rho$，否则保持 $\rho$ 不变、只更新 $\lambda$，避免 $\rho$ 过快增长导致内层问题病态；**这一门控并非原论文内容**，属于本文档针对工程鲁棒性的额外补充，实现时可视情况选择是否启用。外层在满足终止阈值 $\Vert\mathcal{C}_f\Vert\le\varepsilon_{feas}$（或达到最大外层迭代次数上限，作为实时系统的兜底退出条件）后停止。
+### 4.1 世界坐标与换向边界
 
----
+后轴位置由纵向位移沿车头方向积分得到
 
-## 2. 自行车模型下的自动泊车 (APA) 轨迹后处理方法
+$$
+p(u)=p_0+\int_0^u e\bigl(\theta(\zeta)\bigr)s'(\zeta)\,d\zeta .
+$$
 
-本章彻底替换底盘模型为阿克曼自行车模型，并以带有齿轮挡位信息的高质量混合 A* 轨迹为优化输入，重新推导并构建适用于 APA 场景的运动学方程。
+相邻块共享换向处的 $p,\theta,s$。前一块的末值直接作为后一块的初值，因此改变前段转向会影响后续所有位置。若有 $N$ 个行驶块，第 $b$ 块有 $M_b$ 片，优化变量为各块的 $D_b$ 和 $z_{bi}$，共 $\sum_b(1+M_b)$ 个。若停车时必须保持转角，相邻块还要共享一个端点转向系数，变量数减去 $N-1$。
 
-### 2.1. 1 前端混合 A* 路径解析与智能分段
+在块内，令 $A=(A_1,\ldots,A_M)^\top$、$z=(z_1,\ldots,z_M)^\top$。固定基函数后，对路程与转向系数求微分，
 
-混合 A* 输出间距约为 $0.05\text{m}$ 且带挡位的离散点。直接使用会造成极大的维度灾难，需实施以下两步剥离与初值提取：
+$$
+\begin{aligned}
+ds(u)&=ds_0+\sigma P(u)\,dD,\\
+d\theta(u)&=d\theta_0+\sigma\kappa_{\max}
+\left[(A^\top z)\,dD+D A^\top dz\right].
+\end{aligned}
+$$
 
-**物理换挡打断（宏观段）：**
-遍历 A* 节点，前后速度反号的节点定义为换挡尖点（Cusps）。所有尖点被强制设为多项式段的连接点，在该处施加 $\dot{s}_k=0$ 的硬边界条件，保障原地换挡速度严格为 0。每一次起步到停车的连续动作构成一个逻辑 Maneuver 单元，仅用于后续初值提取、分段计数与结果可读性；**工程实现上严禁将其拆分为相互独立求解的优化子问题**——所有 Maneuver 必须共同装入同一个全局 $K(T)$ 系统，换挡点仅作为该链条中的普通中间航点。这是后续 2.6 节“机动融化”机制成立的必要前提：只有代价梯度能够跨越换挡点在相邻 Maneuver 间自由传递，优化器才有能力判断某个 Maneuver 是否值得被压缩至消失，而不是被结构性地锁死为必然存在的独立段。
+在离散积分中，令 $\Delta s_j=s_{j+1}-s_j$，以连续展开的航向计算 $\bar\theta_j=(\theta_j+\theta_{j+1})/2$。记离散位置为 $\hat p_j$，则
 
-**空间等距降采样（微观段）：**
-对单个 Maneuver（长度 $L$）进行等距重采样。设定单段多项式承载距离 $d_{seg} \approx 0.75\text{m}$（2026-09-22 起；此前为 $0.6\text{m}$，经四数据集 0.4~2.0 s 段时长扫描后选定——收敛性/κ/耗时全面不劣于旧值）。
-划分段数 $M = \lceil \frac{L}{d_{seg}} \rceil$。
-以步长 $K_{step} = \lfloor \frac{N-1}{M} \rfloor$ 抽取 A* 锚点，获取期望空间坐标 $p_{w0}^m$、初始累积弧长 $s_m$、初始朝向角 $\theta_m$。估算初始时间 $\tau_m$ 作为 L-BFGS 的精准 Initial Guess。
+$$
+\begin{aligned}
+\hat p_{j+1}&=\hat p_j+e(\bar\theta_j)\Delta s_j,\\
+d\hat p_{j+1}&=d\hat p_j+e(\bar\theta_j)\,d(\Delta s_j)
++n(\bar\theta_j)\Delta s_j\,d\bar\theta_j .
+\end{aligned}
+$$
 
-### 2.2. 2 自行车模型在 $\theta-s$ 空间的无奇异映射
+微分式的第一项传递此前累积的位置变化，后两项分别描述行程和航向变化对当前位移的影响。
 
-针对 `BicycleModelDelta`，我们需要提取无奇异的阿克曼状态与控制量。
-线速度与纵向加速度解析简单：
+### 4.2 车身避障
 
-$$v(t) = \dot{s}(t)$$
+设 $b_k$ 为第 $k$ 个车身外圆相对后轴的局部圆心，$R_o$ 为半径，$R(\theta)$ 为平面旋转矩阵，$\phi$ 为地图的欧氏符号距离场。圆心及其净空为
 
-$$a(t) = \ddot{s}(t)$$
+$$
+c_{jk}=\hat p_j+R(\theta_j)b_k,\qquad g_{jk}=\phi(c_{jk})-R_o .
+$$
 
-**前轮转角 $\delta$ 的解析：**
-根据阿克曼关系 $\dot{\theta} = v \frac{\tan\delta}{L_{base}}$，代入 $v = \dot{s}$：
+对净空求微分，
 
-$$\delta(t) = \arctan\left( L_{base} \frac{\dot{\theta}(t)}{\dot{s}(t)} \right)$$
+$$
+dg_{jk}=\nabla\phi(c_{jk})^\top
+\left(d\hat p_j+R'(\theta_j)b_k\,d\theta_j\right).
+$$
 
-工程实现中对 $\delta$ 同样施加 $\epsilon_g$ 分母正则化：取 $\delta = \arctan\!\big( L_{base}\dot\theta\dot s / (\dot s^2 + \epsilon_g) \big)$，在 $\epsilon_g \to 0$ 且 $\dot s \neq 0$ 时严格退化为上式，同时避免 $(\dot s, \dot\theta) = (0,0)$ 处的 0/0 NaN（与下文 $\dot\delta$ 的"工程安全阀"同源、偏差同阶；注意正则化后的 $\dot\delta$ 并非正则化后 $\delta$ 的精确时间导数，二者只在 $\epsilon_g \to 0$ 时一致）。实现见 `src/core/MINCO_THETA_S/bicycle_kinematics_extractor.h`。
+第一项反映后轴位置变化对净空的影响，第二项反映车身绕后轴旋转时圆心的移动。
 
-**方向盘打角速度 $\dot{\delta}$ 的高阶链式解析：**
-对 $\delta(t)$ 关于时间 $t$ 复合求导以抵消分母，实现无奇异表达：
+<a id="solve"></a>
 
-$$\dot{\delta}(t) = L_{base} \frac{\ddot{\theta}(t)\dot{s}(t) - \dot{\theta}(t)\ddot{s}(t)}{\dot{s}^2(t) + L_{base}^2\dot{\theta}^2(t)}$$
+### 4.3 目标函数与高斯牛顿步
 
-当处于速度为 0 的换挡点时（$\dot{s} \to 0$），极限由洛必达法则给出，确保原地打轮数学连续。
+设 $e_p=\hat p_f-p_{\rm goal}$，$e_\theta$ 为末航向与目标航向的最短角差。将同一块内相邻系数之差记为 $\Delta z$，换向两侧系数之差记为 $\Delta z_{\rm shift}$。令 $m$ 为期望净空，$K$ 为每片避障配点数，$[x]_+=\max(0,x)$。固定方向序列下的目标为
 
-**工程安全阀：分母数值正则化。** 上式分母 $\dot{s}^2(t)+L_{base}^2\dot\theta^2(t)$ 在换挡点趋于 0，洛必达法则给出的是解析极限，但工程实现若靠分支判断在“正常段”与“极限段”之间切换公式，容易引入不连续跳变且难以维护；更稳健的做法是对分母整体施加一个物理量级合理的正则化常数 $\epsilon_g$（例如 $10^{-6}\sim10^{-8}\ \text{m}^2/\text{s}^2$ 量级，依据 $\dot s,\dot\theta$ 典型取值范围标定，不应直接取 `std::numeric_limits<double>::epsilon()` 这类纯浮点精度极限值，否则起不到正则化效果）：
+$$
+\begin{aligned}
+J={}&\sum_b D_b
++w_s\sum_{\rm within}(\Delta z)^2
++w_c\sum_{\rm shifts}(\Delta z_{\rm shift})^2\\
+&+\rho\left(\|e_p\|^2+w_\theta e_\theta^2
++\frac{1}{K}\sum_{j,k}[m-g_{jk}]_+^2\right).
+\end{aligned}
+$$
 
-$$\dot{\delta}(t) \approx L_{base} \frac{\ddot{\theta}(t)\dot{s}(t) - \dot{\theta}(t)\ddot{s}(t)}{\dot{s}^2(t) + L_{base}^2\dot{\theta}^2(t) + \epsilon_g}$$
+第一项是实际路程。权重 $w_s,w_c$ 分别控制块内转向变化和换向两侧转向差的惩罚强度。系数 $\rho$ 控制终点与避障惩罚的整体强度，$w_\theta$ 为航向误差的相对权重。终点与净空以加权残差进入目标，仍须单独验证其可行性。
 
-该正则化必须**同时应用于代价函数值与其解析梯度**——即推导梯度时把 $\epsilon_g$ 当作分母的一部分一并求导，而不是先按无正则化的解析式求出梯度、再单独给数值分母加 $\epsilon_g$，否则梯度与代价评估会不一致，导致 L-BFGS 出现虚假下降方向。这一正则化在 2.6.1 节所述“融化”终点处（$\dot s,\dot\theta$ 同步趋于 0）尤为关键：若不加正则化，该处梯度会因分母趋零而数值爆炸，反而会阻止优化器继续压缩该段。
+把所有变量组成向量 $x$，令 $c^\top x=\sum_b D_b$。将每个残差乘以对应权重的平方根，组成 $F(x)$，则 $J=c^\top x+\|F(x)\|^2$。记雅可比矩阵为 $H=\partial F/\partial x$，代入一阶近似 $F(x+\Delta x)\approx F(x)+H\Delta x$，得到阻尼高斯牛顿方程
 
-### 2.3. 3 泊车专属防奇异物理硬约束与优化目标
+$$
+(H^\top H+\mu I)\Delta x=-H^\top F-\tfrac12 c,\qquad \mu>0 .
+$$
 
-将所有的车辆能力边界转化为多项式内不可除零的二次形态惩罚不等式 $\mathcal{C}_d \le 0$。
+对达到路程或转向系数边界的分量固定其增量，再求解其余自由分量。每次更新都保持 $D_b>0$、$|z_{bi}|\le1$。
 
-**底盘能力硬约束：**
+<a id="delivery"></a>
 
-- **纵向极值约束**：$\mathcal{C}_v = \dot{s}^2 - v_{max}^2 \le 0$，以及 $\mathcal{C}_a = \ddot{s}^2 - a_{max}^2 \le 0$。
-- **前轮最大转角约束**（防奇异平方形态）：
+## 5. 行驶时间与换挡停驻
 
-$$\mathcal{C}_\delta = L_{base}^2 \dot{\theta}^2 - \dot{s}^2 \tan^2(\delta_{max}) \le 0$$
+### 5.1 停车端的单侧转角
 
-- **方向盘打角速度极限**（防奇异交叉乘积形态）：
+停车时 $v=r=0$，瞬时运动学方程无法确定前轮角。沿行驶块趋近停车点 $t_*$，若 $v$ 在此处有 $m$ 阶零点，且 $r$ 含有相同的因子，则可写成
 
-$$\mathcal{C}_{\dot{\delta}} = L_{base}^2 (\ddot{\theta}\dot{s} - \dot{\theta}\ddot{s})^2 - \dot{\delta}_{max}^2 (\dot{s}^2 + L_{base}^2\dot{\theta}^2)^2 \le 0$$
+$$
+v=(t-t_*)^m V(t),\qquad r=(t-t_*)^m Y(t),\qquad V(t_*)\ne0.
+$$
 
-**泊车平顺性核心目标函数 $\mathcal{J}_0$：**
-极小化纵向跃度（抗点头）与角跃度（抗方向盘异响）：
+约去公共因子后，转角和角速率的单侧极限为
 
-$$\mathcal{J}_0 = \int_{0}^{T_s} \left( w_s \dddot{s}^2 + w_\theta \dddot{\theta}^2 \right) dt + \epsilon_T T_s$$
+$$
+\delta_*=\arctan\frac{LY_*}{V_*},\qquad
+\omega_*=\frac{L(\dot Y_*V_*-Y_*\dot V_*)}{V_*^2+L^2Y_*^2}.
+$$
 
-### 2.4. 4 空心边界 ESDF 碰撞检测与双重安全机制
+第 3 节的构造使 $v$ 在两端有二阶零点，$r$ 至少含同阶因子。靠近起点和终点时，凸组合中分别只有首项和末项的权重趋于 1。因此两端的转角极限分别为 $\arctan(L\kappa_{\max}z_1)$ 和 $\arctan(L\kappa_{\max}z_M)$。这就是保持角时可以直接共享端点系数的原因。
 
-彻底摒弃全覆盖圆。仅在 OBB 最外层网格构建空心边界外圆集合 $\{C_1, \dots, C_{N_c}\}$，外圆半径为 $r_{outer}$。
+### 5.2 时间缩放
 
-设时刻 $t$ 的后轴中心为 $(x(t), y(t))$。第 $k$ 个外圆经过旋转平移后，其圆心在世界坐标下的坐标为 $P_k(t)$。距离场查询得 $d_k(t) = \text{ESDF}(P_k(t))$。
+块内 $t=t_0+hu$。改变 $h$ 保持空间曲线和前轮转角不变，且
 
-为兼顾极限贴边与空间宽裕时的居中舒适度，设计双重松弛罚函数：
+$$
+v=\frac{s'}h,\qquad a=\frac{s''}{h^2},\qquad
+\omega=\frac{\delta'}h .
+$$
 
-- **极限安全红线惩罚 $\mathcal{C}_{safe}$**：设定 $margin_{safe} = 0.02\text{m}$。
+以 $\|\cdot\|_\infty$ 表示整个行驶块上的绝对峰值，包含停车端单侧极限。由速度、加速度和转角速率限制可得片时长下界
 
-$$\mathcal{C}_{safe, k}(t) = r_{outer} + margin_{safe} - d_k(t) \le 0$$
+$$
+h\ge\max\left\{
+\frac{\|s'\|_\infty}{v_{\max}},
+\sqrt{\frac{\|s''\|_\infty}{a_{\max}}},
+\frac{\|\delta'\|_\infty}{\omega_{\max}}
+\right\}.
+$$
 
-- **舒适度缓冲惩罚 $\mathcal{C}_{comf}$**：设定 $margin_{comf} = 0.10\text{m}$。
+### 5.3 换挡时间
 
-$$\mathcal{C}_{comf, k}(t) = r_{outer} + margin_{comf} - d_k(t) \le 0$$
+停驻期间 $p,\theta,s$ 保持不变，$v=a=r=0$。设停车前后的前轮转角极限分别为 $\delta_-$、$\delta_+$。允许停车打轮且只限制角速率时，匀速打轮可达到最短转向时间
 
-混合代价项 $\mathcal{I}_{obs, k}(t) = W_{safe}\Phi(\mathcal{C}_{safe, k}) + W_{comf}\Phi(\mathcal{C}_{comf, k})$ 将在时间轴上执行梯形离散积分，并利用 ESDF 的空间梯度链式反传给 L-BFGS 求解器。
+$$
+T_\delta=\frac{|\delta_+-\delta_-|}{\omega_{\max}} .
+$$
 
-**参数设计说明：** $margin_{safe}=0.02\text{m}$ 是一个纯数值意义上的浮点比较安全裕度（防止 $d_k(t)$ 因 ESDF 插值舍入误差在边界附近抖动、导致惩罚项在 0 附近来回跳变），并非依据 ESDF 网格分辨率或物理安全余量反推得到的量，不应与 ESDF 量化误差直接挂钩联动调整。
+设换挡耗时为 $T_g$。并行换挡的停驻时间为 $\max(T_g,T_\delta)$，串行时为 $T_g+T_\delta$。若必须保持角，则要求 $\delta_-=\delta_+$。全程时间为
 
-真正主导系统安全裕度的是外圆本身相对车辆 OBB 轮廓的几何保守性：以实测车辆参数（$5.0\text{m}\times1.9\text{m}$，后悬 $1.1\text{m}$）为例，`outer_row_num=2`（当前 NMPC 生产配置）时外圆相对 OBB 前/后向超出约 $0.215\text{m}$、左右向超出约 $0.157\text{m}$（共 12 个外圆）；提高到 `outer_row_num=4` 时超出量降至约 $0.10\text{m}$（26 个外圆）。由于 MINCO_THETA_S 侧碰撞代价是逐圆软惩罚标量和（而非 NMPC 式逐点逐圆硬不等式约束），增加外圆数量只带来线性代价增长，不会像 NMPC 那样引发约束规模爆炸；因此 `outer_row_num` 在 MINCO_THETA_S 中应作为独立于 NMPC 固定值的可调超参数，后续按“求解耗时 vs. 贴库精度”实测结果调优，无需在设计阶段强行与 NMPC 保持一致。
+$$
+T=\sum_{b=1}^N M_b h_b+\sum_{b=1}^{N-1}T_{{\rm stop},b}.
+$$
 
-### 2.5. 5 APA 终点对齐与 MINCO_THETA_S 双层时空优化
+<a id="physics"></a>
+<a id="verification"></a>
 
-泊车对终点横纵向及姿态精度要求极为苛刻。我们利用 PHR-ALM 方法构建目标函数 $\mathcal{J}_\rho$：
+## 6. 连续区间上的可行性
 
-$$\mathcal{J}_\rho = \mathcal{J}_s' + \frac{\rho}{2} \left\Vert{} (\tilde{x}_f - x_{target}) + \frac{\lambda_x}{\rho} \right\Vert{}^2 + \frac{\rho}{2} \left\Vert{} (\tilde{y}_f - y_{target}) + \frac{\lambda_y}{\rho} \right\Vert{}^2$$
+**运动学约束。** 每片的 $v,r$ 均为至多四次多项式。对非零速区间，转角和角速率上限等价于
 
-**内层循环（L-BFGS 无约束形变）：**
-在固定当前外层惩罚力度 $\lambda, \rho$ 下，利用梯度的反传寻找最优的多项式变量组合（$^w\sigma', \tau, s_f$）。算法在此层只负责解决非线性问题，寻求避障、平滑与当前目标势场的完美平衡。
+$$
+L^2r^2\le v^2\tan^2\delta_{\max},\qquad
+L|\alpha v-ra|\le\omega_{\max}(v^2+L^2r^2).
+$$
 
-**外层循环（乘子更新与工业级收敛判据）：**
+当 $v=r=0$ 时，这两个不等式两侧都为零，需先按第 5 节约去公共因子。约分后的 $\tan\delta$ 和 $\omega$ 都是有理函数。把分子和分母展开到同次数的 Bernstein 基 $\mathcal B_i$ 上，若分母系数 $b_i$ 全为正，则
 
-外层初始状态：第一轮以 $\lambda_x^0=\lambda_y^0=0$ 启动（即从纯软惩罚开始，不预设先验乘子）；初始惩罚权重不建议取任意固定常数，而是按首轮内层收敛后的终点误差与代价量级自适应标定：
+$$
+f=\frac{\sum_i a_i\mathcal B_i}{\sum_i b_i\mathcal B_i}
+=\sum_i\frac{b_i\mathcal B_i}{\sum_j b_j\mathcal B_j}\frac{a_i}{b_i},
+\qquad
+|f|\le\max_i\left|\frac{a_i}{b_i}\right|.
+$$
 
-$$\rho^0 = \text{clip}\left(\frac{\mathcal{J}_s'}{\max(\Vert\mathcal{C}_f\Vert^2, \epsilon_\rho)}, \rho_{min}, \rho_{max}\right)$$
+这与第 3 节的曲率界使用同一个凸组合性质。分母系数全负时可将分子分母同时变号，无法确定同号或上界不够紧时可细分区间。
 
-其中 $\epsilon_\rho$ 是防止初始猜测已接近目标点（$\Vert\mathcal{C}_f\Vert\to0$）时分母趋零导致 $\rho^0$ 数值爆炸的安全阀；裁剪到 $[\rho_{min},\rho_{max}]$ 进一步保证初始权重量级合理——既不会在第一轮内层优化中压过平滑/避障代价项，也不会小到对终点误差毫无牵引力。
+**车身扫掠。** 设后轴到最远车角的距离为 $R_{\max}$。车辆行驶路程 $d$ 时，航向总变化量至多为 $\kappa_{\max}d$，任一车身点的移动距离满足
 
-更新乘子：$\lambda_x^{k+1} = \lambda_x^k + \rho^k (\tilde{x}_f - x_{target})$。
-更新惩罚权重：$\rho^{k+1} = \min \left( (1 + \gamma)\rho^k, \rho_{max} \right)$。
+$$
+d_{\rm body}\le (1+R_{\max}\kappa_{\max})d .
+$$
 
-**工业级收敛判定机制：**
-在此处，我们不仅要让 $(x, y)$ 误差衰减，还要进行严格的角度阈值检查：
+用车身矩形与占据格的分离轴间隙作为距离下界。区间内任一点到较近一端的路程至多为 $d/2$。若两端的间隙下界均大于 $(1+R_{\max}\kappa_{\max})d/2$ 加上位置积分误差界，则整段扫掠与占据格分离。否则可继续细分区间。
 
-- **位置判定**：$e_{pos} = \sqrt{(\tilde{x}_f - x_{target})^2 + (\tilde{y}_f - y_{target})^2} \le 0.05\text{m}$。
-- **姿态判定**：$e_{heading} = \vert{}\text{Normalize}(\tilde{\theta}_f - \theta_{target})\vert{} \le 1.5^\circ$。
-仅当双指标同时满足时，外层循环宣告 MINCO_THETA_S 收敛。
+## 参考文献
 
-最终抽取的解析轨迹 $[x_r(t), y_r(t), \theta_r(t), v_r(t), \delta_r(t)]$ 完全满足无碰撞、无奇异、极端平滑，可直接下发至底层做闭环跟踪。
-
-### 2.6. 6 机动融化机制：全局联动、时间坍缩防护与拓扑修剪
-
-2.1 节要求所有 Maneuver 共享同一全局 $K(T)$ 系统，其根本目的是让优化器具备“融化”多余机动（如无意义的直行-倒车-直行）的能力。本节给出该机制成立所需的完整数学论证与配套工程防护，三者缺一不可。
-
-#### 2.6.1. 1 融化的动力来源：跃度与时间惩罚
-
-驱动融化的能量来自 2.3 节已定义的基础目标：
-
-$$\mathcal{J}_0 = \int_{0}^{T_s} \left( w_s \dddot{s}^2 + w_\theta \dddot{\theta}^2 \right) dt + \epsilon_T T_s$$
-
-对于某个多余的 REV 段，其两端 $\dot s=\ddot s=0$ 边界条件固定，若要在时长 $T$ 内完成净位移 $\Delta s$，最小跃度闭式解的量级为
-
-$$\mathcal{J}_0 \sim \frac{\Delta s^2}{T^5}$$
-
-即代价随 $T^{-5}$ 呈**多项式（有理函数）陡峭增长**（并非指数增长，但增长速率已足够剧烈）。这意味着：若该段位移 $\Delta s$ 本身是路径规划冗余产生、并非绕障必需，优化器唯一能同时压低 $\mathcal{J}_0$ 与 $\epsilon_T T_s$ 两项的方向，就是把 $\Delta s\to0$ 与 $T\to0$ 同步压缩——这正是“融化”在梯度层面的数学含义，机制上与 NMPC 侧“无谓急刹带来巨大代价”是同一物理直觉的连续时间版本。
-
-#### 2.6.2. 2 时间坍缩奇异性与两层数值防护
-
-当某段 $T\to0$ 时，$K(T)$ 可能出现两类不同来源的数值风险，需要分别防护：
-
-**风险一：单段时间退化至零本身的定义域问题。**
-工程上对 $T_i$ 采用正定重参数化并叠加一个极小软下限：
-
-$$T_i = e^{\tau_i} + T_{min} \quad (\text{例如 } T_{min}=0.05\text{s})$$
-
-这样即使 $\tau_i\to-\infty$，$T_i$ 也只会渐近趋于 $T_{min}$ 而不会触及 0，避免 $K(T)$ 相关项定义域失效。需要注意的是，$\mathrm{d}T_i/\mathrm{d}\tau_i=e^{\tau_i}\to0$ 意味着越接近 $T_{min}$，该方向上 L-BFGS 的梯度信号会越来越弱——这是设计上可接受的收敛特性（代价函数在此方向的下降幅度也在同步衰减），而非缺陷，但若观察到某些数据集的 $T_i$ 停留在略高于 $T_{min}$ 处不再下压，应通过适当增大 $\epsilon_T$ 或放宽内层收敛判据缓解，而非归因于实现错误。
-
-**风险二：同一线性系统内多段时间尺度悬殊导致的病态化。**
-这是比风险一更常见、也更容易被忽视的问题：即使 $T_{min}$ 起到了兜底作用，若同一个分块三对角矩阵中同时存在 $T\sim3\text{s}$ 的正常段与 $T\sim0.05\text{s}$ 的融化段，带状 LU 分解仍可能因系数量级悬殊而损失有效精度。标准做法是**装配 $K(T)$ 时对每段采用局部归一化时间** $\tau=t/T_i\in[0,1]$ 构造基函数与连续性条件，解出的是归一化系数，再在需要还原真实导数时按 $T_i$ 的相应幂次缩放回去——这使条件数与各段绝对时长解耦，是 MINCO 类方法能够声称“条件数与轨迹总时长无关”的关键实现细节，应与 $T_{min}$ 软下限**叠加使用**，而非相互替代。
-
-**求解器实现规范。** 装配后的 $K(T)$ 虽是分块三对角矩阵，但工程实现上不建议直接采用 `Eigen::SparseMatrix` + `SparseLU`——通用稀疏求解器对 CSC 格式的构建与分解本身存在堆内存分配与索引开销，且难以严格保证文档声称的 $O(M)$ 复杂度（分解阶段的 fill-in 处理会引入与具体稀疏模式相关的额外常数）。更贴合 MINCO 场景的做法是手写块 Thomas 算法（block tridiagonal solver）：以固定大小的 `Eigen::Matrix<double,6,6>`（对应 $h=3$ 时每段 6 个多项式系数）承载块内运算，全程栈上分配、无堆内存申请，前向消元与回代仅对每个块做固定大小矩阵求逆/LU 分解，可严格达到 $O(M)$ 且缓存友好。
-
-#### 2.6.3. 3 硬修剪：复用拓扑清洗后处理
-
-即便 2.6.1、2.6.2 两步生效，融化后的 REV 段仍会在两端各保留一个 $\dot s=0$ 的结构性零速点（换挡边界条件是硬约束，无法通过连续优化消除本身），最终形态是“停-微动-停”而非真正意义上的连续穿过。因此 MINCO_THETA_S 收敛后必须补一道后处理：
-
-1. 遍历各 Maneuver，若 $|\Delta s|$ 小于阈值（如 $0.05\text{m}$）且朝向变化量 $|\Delta\theta|$ 也低于阈值，判定为“压平废段”予以整体剔除，并将前后同方向 Maneuver 直接拼接；若 $|\Delta s|$ 很小但 $|\Delta\theta|$ 超过阈值（原地掉头式微动），判定为 PIVOT 单独保留，不参与合并。**首/末 Maneuver 例外**：首段承载车辆当前位姿、末段承载已收敛的终点 $x,y,\theta$ 等式约束，二者无论判据量如何均不参与剔除与 PIVOT 重分类，仅允许同向合并（首末段的真实运动方向是输出语义的一部分：重分类为 PIVOT 会丢弃 FORWARD/BACKWARD 信息并阻断同向合并；终点不扰动要求见下方第 3 条）。
-2. **绝不合并方向相反的相邻段**——这一红线与 NMPC 侧 `TopologyCleaner`（[src/util/topology_cleaner.cpp](../src/util/topology_cleaner.cpp)）已验证的设计完全一致，应直接复用其两遍分类算法与判据结构（仅需按 MINCO 输出的连续多项式采样点重新标定量纲/阈值），不建议另起炉灶重新实现一套等价逻辑。
-3. 若拼接处一阶导数（速度/朝向）存在微小跳变，仅做局部几何/样条微调过渡，**不得重新调用全局 MINCO_THETA_S/MINCO_THETA_S 求解**（否则退化回“独立分段”问题），且该微调必须保持已收敛的终点 $x,y,\theta$ 等式约束不被扰动。
+- Zhang 等，[Universal Trajectory Optimization Framework for Differential Drive Robot Class](https://arxiv.org/pdf/2409.07924)，航向与纵向位移的运动状态表示。
+- Wang 等，[MINCO 最优性条件与构造](https://zhepeiwang.github.io/pubs/tro_2022_gcopter.pdf)，最小控制量插值的变分推导。

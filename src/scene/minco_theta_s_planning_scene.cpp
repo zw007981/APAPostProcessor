@@ -21,7 +21,10 @@ MincoThetaSPlanningScene::MincoThetaSPlanningScene() : MincoThetaSPlanningScene(
 std::unique_ptr<MincoThetaSPlanningScene> MincoThetaSPlanningScene::LoadFromFile(
     const std::string& config_file_path) {
     auto scene = std::unique_ptr<MincoThetaSPlanningScene>(new MincoThetaSPlanningScene());
-    scene->init(config_file_path);
+    // 初始化失败时禁止将空的场景资源暴露给求解器。
+    if (!scene->init(config_file_path)) {
+        return nullptr;
+    }
     return scene;
 }
 

@@ -1,4 +1,5 @@
 #include "minco_theta_s_maneuver_segmenter.h"
+#include "minco_theta_s_trace.h"
 
 #include <algorithm>
 #include <cmath>
@@ -50,6 +51,10 @@ std::vector<MincoThetaSManeuverEstimate> MincoThetaSManeuverSegmenter::segment(
         estimates.emplace_back(
             segmentManeuver(maneuver, &cumulative_arc, &prev_theta));
     }
+    if (const auto trace = theta_trace::Active()) {
+        trace->get().original = estimates;
+        trace->get().removed.reserve(estimates.size());
+    }
     // 微段融合（默认关闭）：移除内部摆动微段，θ-s 优化的初始结构不再
     // 携带微抖动换挡
     if (config_.fuse_arc_threshold > 0.0) {
@@ -82,6 +87,9 @@ std::vector<MincoThetaSManeuverEstimate> MincoThetaSManeuverSegmenter::FuseShort
         if (arc_span < config_.fuse_arc_threshold &&
             heading_change < config_.fuse_heading_threshold) {
             fused[i] = true;
+            if (const auto trace = theta_trace::Active()) {
+                trace->get().removed.push_back(i);
+            }
         }
     }
     // 第二遍：重建——移除融合段、后续段的累积弧长整体平移重锚（融合段的

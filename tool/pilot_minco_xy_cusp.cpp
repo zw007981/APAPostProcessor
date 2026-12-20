@@ -1,4 +1,4 @@
-// MINCO_XY cusp 邻域收敛机制 gating 先导实验（006 段 6-3/6-3R 交付 8）
+// MINCO_XY cusp 邻域收敛机制 gating 先导实验
 //
 // 用途：对真实数据集做多臂对照，判定候选机制能否把不可用求解变为可用。
 // 当前轮（R3）= 判据良态等价重构：仅切换 `MincoXyConfig::feasibility_penalty_form`
@@ -8,12 +8,12 @@
 // 每臂输出：求解状态/迭代/重启、初值与终态代价分解、违反峰值与定位、
 // 交付门结论（收敛臂才可融化+过门），并按预登记的三分支判别器输出分支标签
 // （收敛+过门 / 收敛+门因 κ/δ 类拒绝 / 不收敛）。判据预登记见
-// docs/milestones/milestone-006/gating_cusp_mechanism.md 第 9 节。
+// 历史开发记录（已随开发历史整体清理）。
 //
-// 第四轮（R5）= 换挡邻域几何前置重塑（交付 11）：在乘法形态基准上增加
+// 第四轮（R5）= 换挡邻域几何前置重塑：在乘法形态基准上增加
 // "重塑输入"机制臂（`multiform+reshape`），并逐邻域打印重塑报告；任一
 // 触发侧不可行即记"机制不可行（显式失败）"、不进入求解臂。判据预登记见
-// docs/milestones/milestone-006/gating_cusp_mechanism.md 第 11 节。
+// 历史开发记录（已随开发历史整体清理）。
 //
 // 运行：./build/Release/apa_pilot_minco_xy_cusp [输出文件] [数据集...]
 //       ./build/Release/apa_pilot_minco_xy_cusp --geometry-only [数据集...]

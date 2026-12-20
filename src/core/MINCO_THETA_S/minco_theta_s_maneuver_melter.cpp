@@ -1,4 +1,5 @@
 #include "minco_theta_s_maneuver_melter.h"
+#include "minco_theta_s_trace.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -37,6 +38,11 @@ MincoThetaSMeltResult MincoThetaSManeuverMelter::meltAndPrune(
     std::vector<Maneuver> maneuvers =
         SampleMincoThetaSTrajectory(trajectory, estimates, start_position, kinematics,
                               config_.samples_per_segment);
+    // 修剪会丢弃整段或合并端点，须保留原容器。
+    if (const auto trace = theta_trace::Active()) {
+        trace->get().stages[1] = maneuvers;
+        trace->get().pruning = result.maneuver_infos;
+    }
     for (std::size_t m = 0; m < maneuvers.size(); ++m) {
         switch (result.maneuver_infos[m].classification) {
             case MincoThetaSMeltClass::MELTED:

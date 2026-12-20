@@ -1,4 +1,6 @@
 #include "minco_theta_s_solver.h"
+#include "minco_theta_s_trace.h"
+#include "theta_model.h"
 
 #include <LBFGS.h>
 
@@ -10,18 +12,8 @@
 
 namespace apa_post_processor {
 Eigen::VectorXd MincoThetaSSolverProblem::initialGuess() const {
-    const int num_segments = numSegments();
-    Eigen::VectorXd guess(variableCount());
-    for (int m = 0; m + 1 < num_segments; ++m) {
-        guess[2 * m] = initial_waypoints[m].x();
-        guess[2 * m + 1] = initial_waypoints[m].y();
-    }
-    for (int i = 0; i < num_segments; ++i) {
-        guess[2 * (num_segments - 1) + i] =
-            MincoThetaSTrajectory::DurationToTau(initial_durations[i]);
-    }
-    guess[variableCount() - 1] = initial_final_arc_length;
-    return guess;
+    return theta_model::Pack(initial_waypoints, initial_durations,
+                             initial_final_arc_length);
 }
 
 MincoThetaSSolver::MincoThetaSSolver(const MincoThetaSConfig& config)
@@ -138,11 +130,9 @@ MincoThetaSSolverResult MincoThetaSSolver::solve(
         };
         // 内层：L-BFGS 无约束求解（从上一轮外层迭代的解热启动）
         try {
-            LBFGSpp::LBFGSSolver<double, LBFGSpp::LineSearchBacktracking> lbfgs(
-                param);
             double inner_cost = 0.0;
-            result.total_lbfgs_iterations +=
-                lbfgs.minimize(objective, x, inner_cost);
+            result.total_lbfgs_iterations += theta_trace::Minimize(
+                param, objective, x, inner_cost, round_multipliers);
         } catch (const std::exception&) {
             // 内层失败：恢复到上一轮解（首轮恢复到预处理初值），显式标记
             // 失败并返回最后一次成功迭代的轨迹，不继续外层更新
@@ -155,6 +145,11 @@ MincoThetaSSolverResult MincoThetaSSolver::solve(
                 result.terminal_position_error = metrics.position_error;
                 result.terminal_heading_error_deg = metrics.heading_error_deg;
                 result.trajectory = final_trajectory;
+                if (const auto trace = theta_trace::Active()) {
+                    auto& round = trace->get().rounds.back();
+                    round.reused = true;
+                    round.finish(metrics.violation, metrics.heading_error_deg);
+                }
             } catch (const std::exception&) {
                 result.trajectory = MincoThetaSTrajectory{};
             }
@@ -200,6 +195,10 @@ MincoThetaSSolverResult MincoThetaSSolver::solve(
         record.total_cost = breakdown.total;
         record.lbfgs_iterations = result.total_lbfgs_iterations;
         result.history.push_back(record);
+        if (const auto trace = theta_trace::Active()) {
+            trace->get().rounds.back().finish(metrics.violation,
+                                              metrics.heading_error_deg);
+        }
         // 结果字段随每轮刷新，循环任意出口都保留最后一轮解
         result.terminal_position_error = metrics.position_error;
         result.terminal_heading_error_deg = metrics.heading_error_deg;
@@ -337,6 +336,16 @@ double MincoThetaSSolver::evaluateCostAndGradient(const MincoThetaSSolverProblem
                                           const Eigen::VectorXd& x,
                                           Eigen::VectorXd* gradient,
                                           MincoThetaSCostBreakdown* breakdown) const {
+    if (config_.discretization != ThetaDiscretization::BASELINE) {
+        auto result = theta_model::Evaluate(problem, kinematics_, x,
+                                            esdf_penalty, multipliers);
+        *gradient = std::move(result.gradient);
+        if (breakdown) {
+            *breakdown = result.cost;
+        }
+        return result.cost.total;
+    }
+    // 保留原浮点求和顺序，供正式基线独立复跑。
     const int num_segments = problem.numSegments();
     const MincoThetaSTrajectory trajectory = buildTrajectory(problem, x);
     // 辛普森节点前向求值先行：0~2 阶批量采样一次产出，物理惩罚（偶数节
@@ -387,11 +396,13 @@ double MincoThetaSSolver::evaluateCostAndGradient(const MincoThetaSSolverProblem
             dJ_dT(i) -= 5.0 * segment_cost / duration_i;
         }
     }
+    const double jerk = j_s_prime;
     // ---- 时间正则：ε_T·ΣT_i（J_0 的组成部分）----
     for (int i = 0; i < num_segments; ++i) {
         j_s_prime += config_.solver_epsilon_time * trajectory.duration(i);
         dJ_dT(i) += config_.solver_epsilon_time;
     }
+    const double timed = j_s_prime;
     // ---- 物理约束惩罚：并入辛普森偶数节点的梯形积分，梯度经批量基函数
     // 行回传到多项式系数（节点采样复用前向求值结果，不再单独求值）----
     const int num_physics = config_.solver_physics_samples_per_segment;
@@ -477,6 +488,7 @@ double MincoThetaSSolver::evaluateCostAndGradient(const MincoThetaSSolverProblem
                      g_s_dot * sample.s_dot + 2.0 * g_s_ddot * sample.s_ddot);
         }
     }
+    const double physical = j_s_prime;
     // ---- 段时长平衡约束：C_low=ε_low·mean(T)-T_i，C_upp=T_i-ε_upp·mean(T)
     double mean_duration = 0.0;
     for (int i = 0; i < num_segments; ++i) {
@@ -513,6 +525,7 @@ double MincoThetaSSolver::evaluateCostAndGradient(const MincoThetaSSolverProblem
             }
         }
     }
+    const double balanced = j_s_prime;
     // ---- 换挡点 ṡ² 软惩罚（点态，无积分权重）----
     for (const int cusp_index : problem.cusp_segment_indices) {
         const double duration_g = trajectory.duration(cusp_index);
@@ -542,6 +555,7 @@ double MincoThetaSSolver::evaluateCostAndGradient(const MincoThetaSSolverProblem
         // 点态惩罚的显式时长梯度仅含导数缩放项 g·(-1/T)·θ̇
         dJ_dT(cusp_index) -= g_theta_dot * theta_dot_end / duration_g;
     }
+    const double cusp = j_s_prime;
     // ---- 空间项：PHR-ALM 终端 + ESDF 双重惩罚（共享同一组辛普森节点）----
     // 先离散后求导：代价与梯度共用同一组固定求积节点（由
     // computeSimpsonNodeData 统一产出，与终点指标计算共享），保证严格一致
@@ -575,7 +589,6 @@ double MincoThetaSSolver::evaluateCostAndGradient(const MincoThetaSSolverProblem
                 duration_i / num_simpson *
                 ((j == 0 || j == num_simpson) ? 0.5 : 1.0);
             const Eigen::Vector2d& position = simpson_data.node_positions[i * node_stride + j];
-            const double theta = simpson_data.node_samples[i * node_stride + j].d0.x();
             const double s_dot = simpson_data.node_samples[i * node_stride + j].d1.y();
             const double cos_theta = simpson_data.node_cos[i * node_stride + j];
             const double sin_theta = simpson_data.node_sin[i * node_stride + j];
@@ -697,30 +710,19 @@ double MincoThetaSSolver::evaluateCostAndGradient(const MincoThetaSSolverProblem
         breakdown->minco_theta_s_terminal = minco_theta_s_terminal;
         breakdown->esdf_penalty = esdf_penalty_cost;
     }
+    // 目标分项不重复计入已包含在平滑代价中的避障罚。
+    if (const auto trace = theta_trace::Active();
+        trace && !trace->get().rounds.empty()) {
+        trace->get().rounds.back().terms = {
+            jerk, timed - jerk, physical - timed, balanced - physical,
+            cusp - balanced, 0.0, esdf_penalty_cost, minco_theta_s_terminal};
+    }
     return total;
 }
 
 MincoThetaSTrajectory MincoThetaSSolver::buildTrajectory(const MincoThetaSSolverProblem& problem,
                                            const Eigen::VectorXd& x) const {
-    const int num_segments = problem.numSegments();
-    if (x.size() != problem.variableCount()) {
-        throw std::invalid_argument("决策变量维数与问题规模不匹配");
-    }
-    std::vector<Eigen::Vector2d> waypoints(num_segments > 0 ? num_segments - 1
-                                                            : 0);
-    for (int m = 0; m + 1 < num_segments; ++m) {
-        waypoints[m] = Eigen::Vector2d(x[2 * m], x[2 * m + 1]);
-    }
-    std::vector<double> durations(num_segments);
-    for (int i = 0; i < num_segments; ++i) {
-        durations[i] =
-            MincoThetaSTrajectory::TauToDuration(x[2 * (num_segments - 1) + i]);
-    }
-    MincoThetaSBoundaryCondition2d end = problem.end;
-    end.s.pos = x[x.size() - 1];
-    MincoThetaSTrajectory trajectory;
-    trajectory.setTrajectory(problem.start, end, waypoints, durations);
-    return trajectory;
+    return theta_model::Build(problem.start, problem.end, problem.numSegments(), x);
 }
 
 MincoThetaSSolver::SimpsonNodeData MincoThetaSSolver::computeSimpsonNodeData(
@@ -778,13 +780,18 @@ MincoThetaSSolver::SimpsonNodeData MincoThetaSSolver::computeSimpsonNodeData(
 
 MincoThetaSSolver::TerminalMetrics MincoThetaSSolver::computeTerminalMetrics(
     const MincoThetaSSolverProblem& problem, const MincoThetaSTrajectory& trajectory) const {
-    const SimpsonNodeData simpson_data =
-        computeSimpsonNodeData(trajectory, problem.start_position);
-    const int node_stride = simpson_data.node_stride;
     TerminalMetrics metrics;
-    metrics.end_position = problem.start_position;
-    for (int i = 0; i < trajectory.numSegments(); ++i) {
-        metrics.end_position += simpson_data.segment_displacements[i];
+    if (config_.discretization == ThetaDiscretization::BASELINE) {
+        const auto data = this->computeSimpsonNodeData(trajectory, problem.start_position);
+        metrics.end_position = problem.start_position;
+        for (const auto& displacement : data.segment_displacements) {
+            metrics.end_position += displacement;
+        }
+    } else {
+        const theta_model::Grid grid(trajectory, problem.start_position,
+            config_.solver_simpson_subintervals,
+            config_.discretization == ThetaDiscretization::SHARED);
+        metrics.end_position = grid.nodes().back().position;
     }
     metrics.violation = metrics.end_position - problem.target_position;
     metrics.position_error = metrics.violation.norm();

@@ -5,8 +5,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "../preprocessing/preprocessing_pipeline.h"
 #include "../util/topology_cleaner.h"
@@ -16,7 +18,10 @@
 #include "MINCO_THETA_S/minco_theta_s_preprocessor.h"
 #include "MINCO_THETA_S/minco_theta_s_solver.h"
 #include "MINCO_THETA_S/minco_theta_s_steer_padding.h"
+#include "MINCO_THETA_S/minco_theta_s_trace.h"
 #include "MINCO_THETA_S/minco_theta_s_trajectory_sampler.h"
+#include "MINCO_THETA_S/theta_quadrature.h"
+#include "MINCO_THETA_S/theta_route.h"
 #include "MINCO_XY/minco_xy_cusp_reshaper.h"
 #include "MINCO_XY/minco_xy_delivery_gate.h"
 #include "MINCO_XY/minco_xy_delivery_retimer.h"
@@ -109,7 +114,16 @@ void ResampleToUniformSpacing(std::vector<Maneuver>* maneuvers) {
     if (maneuvers == nullptr) {
         return;
     }
+    const auto trace = theta_trace::Active();
+    if (trace) {
+        trace->get().interpolation.reserve(maneuvers->size());
+    }
     for (auto& m : *maneuvers) {
+        if (trace) {
+            // 直接保留弦与权重，避免从相同位置或时间反猜父点。
+            auto& links = trace->get().interpolation.emplace_back();
+            links.reserve(m.points.size());
+        }
         auto& pts = m.points;
         if (pts.size() < 3) {
             continue;
@@ -135,6 +149,9 @@ void ResampleToUniformSpacing(std::vector<Maneuver>* maneuvers) {
                 const double t =
                     std::clamp((next_s - carry) / seg_len, 0.0, 1.0);
                 out.push_back(InterpolatePoint(prev, cur, t));
+                if (trace) {
+                    trace->get().interpolation.back().emplace_back(i - 1, t);
+                }
                 next_s += DELTA_DIST;
             }
             carry = seg_end;
@@ -637,6 +654,9 @@ void LoadMincoThetaSConfigOverrides(const nlohmann::json& details,
         throw std::invalid_argument(
             "LoadMincoThetaSConfigOverrides received null config!!!");
     }
+    if (details.contains("delivery")) {
+        theta_route::LoadOptions(details.at("delivery"), config->delivery);
+    }
     // ESDF 双重安全惩罚节（与 MincoThetaSConfig 扁平字段同名）
     const auto& esdf = JsonSectionOrEmpty(details, "esdf");
     LoadJsonFieldIfPresent(esdf, "margin_safe", &config->margin_safe);
@@ -694,6 +714,11 @@ MincoXyConfig PostProcessor::DeriveKinematicsConfig(
 
 PostProcessorResult PostProcessor::optimizeMincoThetaS(
     const Path& init_path, const MincoThetaSConfig& minco_theta_s_config) const {
+    if (minco_theta_s_config.delivery.enabled) {
+        return theta_route::Plan(init_path, vehicle_params_, footprint_model_,
+                                 esdf_map_, DeriveKinematicsConfig(
+                                                vehicle_params_, minco_theta_s_config));
+    }
     PostProcessorResult result;
     const auto t_start = std::chrono::steady_clock::now();
     // 统一记录耗时和交付统计，失败时路径为空。
@@ -732,10 +757,18 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
         // 1) 前端解析与分段：换挡打断 + 空间等距降采样
         const MincoThetaSManeuverSegmenter segmenter(derived);
         const auto estimates = segmenter.segment(init_path);
+        const auto trace = theta_trace::Active();
+        if (trace) {
+            trace->get().config = derived;
+            trace->get().fused = estimates;
+        }
         // 2) 预处理粗优化：把初值拉近前端路径并满足运动学约束
         const MincoThetaSPreprocessor preprocessor(derived);
         const auto pre_result =
             preprocessor.preprocess(estimates, start_position);
+        if (trace) {
+            trace->get().preliminary = pre_result.trajectory;
+        }
         // 预处理未达到终点要求时，不进入主求解。
         if (!pre_result.success) {
             result.message = "MINCO_THETA_S preprocessing failed (max endpoint error " +
@@ -746,15 +779,33 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
         // 保留粗优化结果作为优化前基线。
         // 两次采样共用离散化工具、采样密度和运动学提取器，
         // 便于比较主优化和机动融化带来的变化。
-        result.intermediate_traces.emplace_back(
-            "minco_theta_s_preprocessed",
-            FlattenManeuvers(SampleMincoThetaSTrajectory(
-                pre_result.trajectory, estimates, start_position, kinematics,
-                derived.samples_per_segment)));
+        {
+            // 预处理与主求解可选不同密度，采样使用各自求解时的网格。
+            std::optional<BicycleKinematicsExtractor> pre_kinematics;
+            if (theta_model::UsesPairs(derived.discretization) &&
+                derived.pre_simpson_subintervals != derived.solver_simpson_subintervals) {
+                auto pre_config = derived;
+                pre_config.solver_simpson_subintervals = derived.pre_simpson_subintervals;
+                pre_kinematics.emplace(pre_config);
+            }
+            auto preliminary = SampleMincoThetaSTrajectory(
+                pre_result.trajectory, estimates, start_position,
+                pre_kinematics ? *pre_kinematics : kinematics,
+                derived.samples_per_segment);
+            result.intermediate_traces.emplace_back(
+                "minco_theta_s_preprocessed", FlattenManeuvers(preliminary));
+            if (trace) {
+                trace->get().stages[0] = std::move(preliminary);
+            }
+        }
         // 3) PHR-ALM 主优化：内层 L-BFGS + 外层乘子/惩罚权重更新
         const MincoThetaSSolver solver(derived);
         const auto solve_result = solver.solve(
             estimates, pre_result, start_position, esdf_map_, footprint_model_);
+        if (trace) {
+            trace->get().solution = solve_result.trajectory;
+            trace->get().status = solve_result.status;
+        }
         if (solve_result.trajectory.numSegments() == 0) {
             // 内层首轮即失败或轨迹重建失败：无任何可用轨迹，显式失败
             result.message = "MINCO_THETA_S solve failed: no valid trajectory produced";
@@ -765,6 +816,9 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
         const auto melt_result = melter.meltAndPrune(
             solve_result.trajectory, estimates, start_position, kinematics);
         Path optimized = melt_result.path;
+        if (trace) {
+            trace->get().stages[2] = std::as_const(optimized).getManeuvers();
+        }
         // 空路径无法重切方向或验证终点。
         if (optimized.empty()) {
             result.message = "MINCO_THETA_S melt produced empty path";
@@ -774,6 +828,9 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
         // 揉库时同一段内可能先倒车、再前进、再倒车，
         // 每次实际反向都要计入输出段数。
         ResegmentByVelocityDirection(&optimized, derived.v_epsilon);
+        if (trace) {
+            trace->get().stages[3] = std::as_const(optimized).getManeuvers();
+        }
         // 换挡窗口的净航向变化较小时，保持零速和车头方向，
         // 按转角速率上限过渡。真实的原地转向窗口不作改写，
         // 阿克曼车辆需要通过多次换挡完成这类转向。
@@ -783,6 +840,9 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
         padding_config.pad_steer_rate = vehicle_params_.max_steer_rate;
         const auto padding_stats =
             ApplySteerPadding(optimized.getManeuvers(), padding_config);
+        if (trace) {
+            trace->get().stages[4] = std::as_const(optimized).getManeuvers();
+        }
         if (padding_stats.windows_legalized > 0 ||
             padding_stats.windows_skipped > 0) {
             LOG_FMT_INFO("MINCO_THETA_S steer padding: legalized={}, skipped={}",
@@ -828,6 +888,9 @@ PostProcessorResult PostProcessor::optimizeMincoThetaS(
         // 点距过小会放大差分曲率中的航向误差。
         // 按前端间隔DELTA_DIST重采样后再计算曲率。
         ResampleToUniformSpacing(&optimized.getManeuvers());
+        if (trace) {
+            trace->get().stages[5] = std::as_const(optimized).getManeuvers();
+        }
         optimized.finalize();
         // 将重采样后的各段依次展平，
         // 保留运动学量和已有时间戳，供绘图及下游使用。
@@ -1059,7 +1122,7 @@ bool PostProcessor::PreferControlCandidate(const PostProcessorResult& melt,
     if (!control.success) {
         return false;
     }
-    // maneuver 数少优先（本 Milestone 的主目标维度）
+    // maneuver 数少优先（本轮优化的主目标维度）
     if (control.final_maneuvers != melt.final_maneuvers) {
         return control.final_maneuvers < melt.final_maneuvers;
     }

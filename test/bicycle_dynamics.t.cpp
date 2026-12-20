@@ -96,7 +96,7 @@ void ExpectMatrixAllNear(const Eigen::MatrixBase<TDerivedA>& analytic,
     }
 }
 
-// 测试解析雅可比与有限差分的全元素对拍（本 Milestone 的核心验收）。
+// 测试解析雅可比与有限差分的全元素对拍（核心验收）。
 // 因为漏写中点角新增非零元与写错链阶 dt 幂次是最常见的实现 bug，
 // 所以必须在多个代表性运行点（含 cusp 过零与大转角）上逐元素对照，
 // 而非只抽查对角块。

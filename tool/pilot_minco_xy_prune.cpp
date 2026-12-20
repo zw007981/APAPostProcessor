@@ -3,13 +3,13 @@
 // 用途：在投入 004 其余交付物之前，用最小成本判定"输入路径先按既有
 // topology_cleaner 两遍约定修剪、再交给 MINCO_XY 求解"是否能让真实数据
 // 集（data1，003 实测初值可行性罚约 3.6e9 的最坏组）从"求解不可用"变为
-// "求解可用"，从而判定 004 第 6 项（四数据集交付门验收）是否可达。
+// "求解可用"，从而判定四数据集交付门验收是否可达。
 //
-// 判据在实验前已预登记于 docs/milestones/milestone-004/pilot_prune_solve.md，
+// 判据在实验前已预登记（历史开发记录，已随开发历史整体清理），
 // 本工具只负责产出同口径诊断面板，不做任何结论解释。
 //
 // 运行：./build/Release/apa_pilot_minco_xy_prune [输出文件] [数据集 JSON...]
-// 默认数据集：data/rub_park/data1.json（003 实测最坏组）
+// 默认数据集：data/rub_park/data1.json（历史实测最坏组）
 #include <algorithm>
 #include <cmath>
 #include <cstddef>

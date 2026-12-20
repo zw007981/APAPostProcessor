@@ -131,6 +131,10 @@ void WriteSceneReport(const std::string& file, const PlanningScene& scene,
             {"accel", car.max_accel},
             {"decel", car.max_decel}};
     }
+    if (result.theta_report.is_object()) {
+        output["theta_report"] = result.theta_report;
+        output["stage"] = result.theta_report.at("stage");
+    }
     if (result.spatial_result) {
         SpatialEvidence(*result.spatial_result, output);
     }

@@ -33,7 +33,7 @@ using PhysicalDist = double;
 //   恒指向图内；与 L8.2 叠加后全场在边界上构造性连续。恰在边界上
 //   （‖q−p‖≈0）时回落图内场值（连续延拓，不再返回零梯度）
 // - 越界查询不再逐条告警（L8.5）：恢复场使小幅越界成为合法探测，逐次
-//   告警曾单次运行刷 8 万行日志、把本缺陷掩盖了三个 Milestone；改为
+//   告警曾单次运行刷 8 万行日志、把本缺陷掩盖了多轮开发；改为
 //   原子计数 + 编排层单次汇总
 class ESDFMap {
     // 双线性插值参数
@@ -144,6 +144,11 @@ class ESDFMap {
     int getHeight() const { return height_; }
     // 地图原点
     Position getOrigin() const { return origin_; }
+    // 从整格距离的符号恢复占据（包含已标占的外圈）。
+    bool isOccupiedCell(int row, int col) const {
+        return row < 0 || col < 0 || row >= height_ || col >= width_ ||
+               distance_data_[this->getIndex(row, col)] <= 0;
+    }
     // 栅格总数
     GridIndex size() const { return size_; }
     // 判断坐标是否在地图范围内

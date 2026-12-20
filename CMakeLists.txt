@@ -276,7 +276,7 @@ target_link_libraries(apa_pilot_minco_xy_prune PRIVATE apa_core_lib stc_SQP_core
 add_executable(apa_sweep_minco_xy_melt ${CMAKE_CURRENT_SOURCE_DIR}/tool/sweep_minco_xy_melt.cpp)
 target_link_libraries(apa_sweep_minco_xy_melt PRIVATE apa_core_lib stc_SQP_core_lib)
 
-# MINCO_XY cusp 邻域收敛机制 gating 先导实验（006 段 6-3 交付 8）
+# MINCO_XY cusp 邻域收敛机制 gating 先导实验
 add_executable(apa_pilot_minco_xy_cusp ${CMAKE_CURRENT_SOURCE_DIR}/tool/pilot_minco_xy_cusp.cpp)
 target_link_libraries(apa_pilot_minco_xy_cusp PRIVATE apa_core_lib stc_SQP_core_lib)
 

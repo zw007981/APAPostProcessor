@@ -105,6 +105,8 @@ struct PostProcessorResult {
     nlohmann::json effective_config;
     // 共享只读的连续时间轴与逐候选诊断，失败时可保留淘汰记录。
     std::shared_ptr<const TopologyResult> spatial_result;
+    // 时间轨迹的逐候选证据，默认不分配。
+    nlohmann::json theta_report;
 };
 
 // 自适应间隔重试配置。

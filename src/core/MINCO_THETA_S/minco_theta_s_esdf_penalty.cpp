@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "../NMPC/vehicle_circle_geometry.h"
+#include "theta_map.h"
 
 namespace apa_post_processor {
 MincoThetaSEsdfPenalty::MincoThetaSEsdfPenalty(const ESDFMap& esdf_map,
@@ -60,7 +61,11 @@ void MincoThetaSEsdfPenalty::accumulateCircle(const Eigen::Vector2d& local_cente
     // 圆心世界坐标 P_k = (x,y) + R(θ)·p_k^local
     const double cx = x + cos_theta * lx - sin_theta * ly;
     const double cy = y + sin_theta * lx + cos_theta * ly;
-    const auto [dist, grad] = esdf_map_.getDistAndGrad(cx, cy);
+    if (!std::isfinite(cx) || !std::isfinite(cy)) {
+        throw std::domain_error("外圆坐标非有限");
+    }
+    const bool exact = config_.discretization == ThetaDiscretization::EXACT;
+    const auto [dist, interpolated] = esdf_map_.getDistAndGrad(cx, cy);
     const double c_safe = circle_radius_ + config_.margin_safe - dist;
     const double c_comf = circle_radius_ + config_.margin_comf - dist;
     // 两段三次外点罚共享同一个空间梯度方向（仅边界值不同），合并为一个
@@ -78,6 +83,9 @@ void MincoThetaSEsdfPenalty::accumulateCircle(const Eigen::Vector2d& local_cente
     if (factor <= 0.0) {
         return;
     }
+    // 仅激活的外圆需要读取四角距离。
+    const Eigen::Vector2d grad = exact ? theta_model::DistanceGradient(esdf_map_, cx, cy)
+                                       : interpolated;
     // 圆心随 θ 旋转的几何链式法则：dP_k/dθ = dR/dθ·p_k^local
     const double dcx_dtheta = -sin_theta * lx - cos_theta * ly;
     const double dcy_dtheta = cos_theta * lx - sin_theta * ly;

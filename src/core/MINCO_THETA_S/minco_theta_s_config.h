@@ -3,6 +3,70 @@
 #include "../../util/config.h"
 
 namespace apa_post_processor {
+// 受控对照只由C++实验入口选择，不读取用户路由配置。
+enum class ThetaDiscretization {
+    // 原求解器及梯形交付。
+    BASELINE,
+    // 共用求值器，保留旧的整片权重部分和。
+    SHARED,
+    // 成对积分和配套转置，仍用原地图梯度。
+    PAIRED,
+    // 在成对积分基础上对距离插值解析求导。
+    EXACT
+};
+// 一组统一的交付配置，能力项显式记录仿真假设。
+struct DeliveryOptions {
+    // 旧配置缺少该节时保持原对照入口。
+    bool enabled = false;
+    // 停车时是否允许改变前轮角。
+    bool resteer = true;
+    // 换挡能否与打轮同时进行。
+    bool parallel = true;
+    // 换挡耗时，单位秒。
+    double shift = 0.5;
+    // 交付最大时间间隔，单位秒。
+    double step = 0.08;
+    // 交付最大弧长间隔，单位米。
+    double spacing = 0.05;
+    // 按初始段长分片的目标间距，单位米。
+    double piece = 1.1;
+    // 每个运动块的最少分片数。
+    int minimum = 4;
+    // 每片避障配点数。
+    int intervals = 3;
+    // 每个拓扑的内层迭代预算（含未接受步）。
+    int iterations = 24;
+    // 相邻转向系数差平方权重。
+    double smooth = 0.25;
+    // 换向两侧转向差代价。
+    double seam = 0.08;
+    // 安全外圆的目标净空，单位米。
+    double margin = 0.055;
+    // 位姿与净空残差的共同罚权。
+    double penalty = 2000;
+    // 首轮求解降低罚权，改善非线性初值。
+    bool continuation = true;
+    // 长段限速台阶的过渡宽度。
+    double taper = 0.2;
+    // 原路径的短段融合初值。
+    bool fusion = true;
+    // 内部小段的融合距离上限，首末段始终保护。
+    double fusion_length = 1.5;
+    // 短接必须节省的初始路程，单位米。
+    double saving = 0.05;
+    // 用几何短接补充初值。
+    bool shortcuts = true;
+    // 几何短接初值的相对曲率上限。
+    double shortcut_ratio = 0.84;
+    // 一次提出一组短段重接，拆分探测时关闭。
+    bool batch = true;
+    // 后端从已求解的实际距离提出重接候选。
+    bool prune = true;
+    // 后端可尝试消除的最大行驶长度。
+    double prune_length = 1.6;
+    // 后端重接试探预算。
+    int retries = 2;
+};
 // MINCO_THETA_S 配置
 struct MincoThetaSConfig : public Config {
     // ===== 运动学映射与物理约束（BicycleKinematicsExtractor）=====
@@ -196,5 +260,19 @@ struct MincoThetaSConfig : public Config {
     double pad_steer_rate = 0.4;
     // 替换序列的采样间隔 (s)
     double sample_dt = 0.1;
+    // 正式时间轨迹选项。
+    DeliveryOptions delivery;
+    // 逐片对照使用的偶数积分网格。
+    int leg_intervals = 32;
+    // 逐片对照的外层预算。
+    int leg_rounds = 5;
+    // 逐片对照的内层预算。
+    int leg_iterations = 100;
+    // 首轮等式后开放的终点半径上限。
+    double leg_radius = 0.01;
+    // 半径占位置容差的比例。
+    double leg_fraction = 0.2;
+    // 默认保留原算法，实验不改变生产配置。
+    ThetaDiscretization discretization = ThetaDiscretization::BASELINE;
 };
 }  // namespace apa_post_processor

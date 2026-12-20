@@ -1,4 +1,31 @@
 {
     "algorithm": "minco_theta_s",
-    "outer_row_num": 2
+    "outer_row_num": 2,
+    "delivery": {
+        "batch": true,
+        "continuation": false,
+        "enabled": true,
+        "fusion": false,
+        "fusion_length": 1.5,
+        "intervals": 2,
+        "iterations": 18,
+        "margin": 0.085,
+        "minimum": 3,
+        "parallel": true,
+        "penalty": 450.0,
+        "piece": 1.9,
+        "prune": true,
+        "prune_length": 1.6,
+        "resteer": true,
+        "retries": 2,
+        "saving": 4.0,
+        "seam": 0.2,
+        "shift": 0.5,
+        "shortcut_ratio": 0.9,
+        "shortcuts": true,
+        "smooth": 0.12,
+        "spacing": 0.05,
+        "step": 0.08,
+        "taper": 0.0
+    }
 }

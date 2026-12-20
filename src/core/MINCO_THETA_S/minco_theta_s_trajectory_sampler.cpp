@@ -1,7 +1,10 @@
 #include "minco_theta_s_trajectory_sampler.h"
 
 #include <cmath>
+#include <optional>
 #include <stdexcept>
+
+#include "theta_quadrature.h"
 
 namespace apa_post_processor {
 std::vector<Maneuver> SampleMincoThetaSTrajectory(
@@ -15,6 +18,12 @@ std::vector<Maneuver> SampleMincoThetaSTrajectory(
     }
     if (samples_per_segment < 2) {
         throw std::invalid_argument("每段采样点数须 >= 2");
+    }
+    // 离散模型固定后，交付点距只改变查询时刻。
+    std::optional<theta_model::Grid> grid;
+    if (theta_model::UsesPairs(kinematics.config().discretization)) {
+        grid.emplace(trajectory, start_position,
+                     kinematics.config().solver_simpson_subintervals);
     }
     const int num_samples = samples_per_segment;
     std::vector<Maneuver> maneuvers;
@@ -44,7 +53,10 @@ std::vector<Maneuver> SampleMincoThetaSTrajectory(
         sample.s_ddot = evals.d2.y();
         const Eigen::Vector2d direction(std::cos(sample.theta),
                                         std::sin(sample.theta));
-        if (has_prev_sample) {
+        if (grid) {
+            position = grid->position(global_segment,
+                                      local_time / trajectory.duration(global_segment));
+        } else if (has_prev_sample) {
             position +=
                 0.5 * (global_time - prev_sample_time) *
                 (prev_s_dot * prev_direction + sample.s_dot * direction);
