@@ -14,6 +14,44 @@
 #include "path_to_ocp_converter.h"
 
 namespace apa_post_processor {
+// 全时域行驶量优化。未启用时保留原始七维时间网格。
+struct PhaseConfig {
+    // 仅用于七维、静止起步且允许停车打轮的请求。
+    bool enabled = false;
+    // 累计航向跨越半圈时，用端点最短角差初始化打靶变量。
+    bool short_angle_seed = true;
+    // 试算和终轮共用的最小走廊余量(m)。
+    double margin_floor = 0.15;
+    // 压缩时域后保持的最小跃度积分权重。
+    double jerk_weight_floor = 1.0;
+    // 终轮相对上一轮打靶位置的最大逐轴死区(m)。
+    double deadband_cap = 0.18;
+    // 单位行驶距离代价。
+    double length_weight = 0.1;
+    // 单段对数惩罚系数。
+    double sparsity_weight = 22;
+    // 终轮拒步后允许一次原航向重启，0表示禁用。
+    double recovery_weight = 0;
+    // 对数惩罚的特征长度(m)。
+    double scale = 0.3;
+    // 对上一轮打靶位置的二次近端权重。
+    double tracking = 0.02;
+    // 按段弧长分配的打靶间距(m)。
+    double spacing = 0.48;
+    // 运动时间相对参考时长的比例。
+    double time_scale = 1.32;
+    // 每轮搜索的SQP步数预算。
+    int iterations = 7;
+    // 最大行驶量重加权轮次。
+    int rounds = 2;
+    // 尝试激活零行驶量约束的距离阈值(m)。
+    double activation = 1e-5;
+    // 搜索轮次的增量正则。
+    double regularization = 0.005;
+    // 拒绝非法罚权和无界计算预算。
+    void validate() const;
+};
+
 // NMPC 求解器配置：继承通用 Config，追加 SQP / HPIPM / 迭代走廊等专有参数。
 struct NMPCConfig : public Config {
     // 过渡期：保留 PathToOcpConfig 以兼容现有业务代码（后续统一到 Config
@@ -24,7 +62,7 @@ struct NMPCConfig : public Config {
     std::optional<Eigen::MatrixXd> static_corridor_C;
     // 静态舒适走廊线性不等式右端项，长度与 static_corridor_C 行数一致
     std::optional<Eigen::VectorXd> static_corridor_d;
-    // 迭代走廊硬边界安全裕度 (m)，吸收线性化截断误差
+    // 动态走廊优化余量(m)，允许用松弛违反
     double corridor_hard_margin = 0.05;
     // 迭代走廊 HPIPM 软约束二次项权重（Zu，进 Hessian 对角块）
     double corridor_soft_quadratic_weight = 1e8;
@@ -46,12 +84,15 @@ struct NMPCConfig : public Config {
     bool use_static_corridor_soft_constraint = false;
     // 静态舒适走廊 HPIPM 松弛变量惩罚权重
     double static_corridor_soft_weight = 10.0;
-    // SQP 平稳性收敛阈值（步长判停）
+    // SQP未缩放增量收敛阈值
     double sqp_stationarity_tol = 1e-3;
-    // SQP KKT 残差收敛阈值
+    // SQP打靶缺陷收敛阈值，沿用历史字段名
     double sqp_kkt_tol = 1e-3;
     // SQP 约束违反收敛阈值
     double sqp_constr_viol_tol = 1e-3;
+
+    // 行驶量与网格迭代参数。
+    PhaseConfig phases;
 
     // === NMPC 使用的预处理管线配置 ===
     // B 样条平滑器配置

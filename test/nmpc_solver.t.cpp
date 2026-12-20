@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <future>
 #include <stdexcept>
 
 #include "core/NMPC/nmpc_solver.h"
@@ -499,3 +500,81 @@ TEST(StaticCorridorLinearConstraintTest, EvaluateThrowsOnEmptyP) {
 }
 
 }  // namespace apa_post_processor
+
+namespace apa_post_processor {
+// 靠近切口的跟踪和静态线性化都应使用局部角差。
+TEST(NmpcSolverTest, TrustRegionsUseLocalAngle) {
+    const ThetaTrustRegionConstraint trust(0.01);
+    stc_SQP::Vector x = stc_SQP::Vector::Zero(7);
+    x(2) = -PI + 0.01;
+    stc_SQP::Vector p = stc_SQP::Vector::Zero(stc_SQP::STAGE_PARAM_DIM), g;
+    p(1) = PI - 0.01;
+    trust.evaluate(x, {}, p, g);
+    EXPECT_NEAR(g(0), 0.01, 1e-12);
+    stc_SQP::Matrix C = stc_SQP::Matrix::Zero(1,7);
+    C(0,2) = 1;
+    const stc_SQP::Vector d = stc_SQP::Vector::Constant(1,p(1));
+    const StaticCorridorLinearConstraint frozen(C, d, 0, 1, 1, false);
+    frozen.evaluate(x, {}, p, g);
+    EXPECT_NEAR(g(0), 0.02, 1e-12);
+}
+}
+
+namespace apa_post_processor {
+// 单独启动此用例时，日志首次安装和同键借还都会并发发生。
+TEST(NmpcSolverTest, ConcurrentInstancesAndRetryMatchSerial) {
+    const auto vehicle = MakeVehicleParams();
+    const auto map = MakeEmptyEsdfMap();
+    const VehicleFootprintModel model(vehicle, 233, 2, 2);
+    std::promise<void> ready;
+    auto start = ready.get_future().share();
+    const auto solve = [&](int index) {
+        PathToOcpConfig options;
+        options.dt = index % 2 ? 0.25 : 0.35;
+        const auto problem = PathToOcpConverter(vehicle, options).convert(
+            MakeStraightLineSwitchbackPath());
+        NMPCConfig config;
+        config.max_iter = 1;
+        config.short_n_threshold = 1000;
+        start.wait();
+        const NmpcSolver solver(vehicle, model, config);
+        const auto run = [&]() {
+            return solver.optimize(problem.ocp, problem.init_guess, map);
+        };
+        const auto initial = run();
+        auto invalid = problem.init_guess;
+        invalid.x.clear();
+        const auto failed = solver.optimize(problem.ocp, invalid, map);
+        EXPECT_TRUE(failed.trajectory.x.empty());
+        const auto retry = run();
+        EXPECT_EQ(initial.trajectory.x.size(), retry.trajectory.x.size());
+        return retry.trajectory;
+    };
+    constexpr int COUNT = 6;
+    std::vector<std::future<stc_SQP::Trajectory>> workers;
+    workers.reserve(COUNT);
+    for (int i = 0; i < COUNT; ++i) {
+        workers.emplace_back(std::async(std::launch::async, solve, i));
+    }
+    ready.set_value();
+    std::vector<stc_SQP::Trajectory> concurrent;
+    concurrent.reserve(COUNT);
+    for (auto& worker : workers) {
+        concurrent.push_back(worker.get());
+    }
+    const auto first = solve(0), second = solve(1);
+    ASSERT_NE(first.x.size(), second.x.size());
+    for (int i = 0; i < COUNT; ++i) {
+        const auto& serial = i % 2 ? second : first;
+        ASSERT_FALSE(serial.x.empty());
+        ASSERT_EQ(concurrent[i].x.size(), serial.x.size());
+        ASSERT_EQ(concurrent[i].u.size(), serial.u.size());
+        for (std::size_t k = 0; k < serial.x.size(); ++k) {
+            EXPECT_TRUE(concurrent[i].x[k].isApprox(serial.x[k], 1e-10));
+            if (k < serial.u.size()) {
+                EXPECT_TRUE(concurrent[i].u[k].isApprox(serial.u[k], 1e-10));
+            }
+        }
+    }
+}
+}

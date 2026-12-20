@@ -11,7 +11,8 @@ namespace apa_post_processor {
 DifferentialFlatnessSolver::DifferentialFlatnessSolver(
     const DifferentialFlatnessSolverConfig& config)
     : config_(config) {
-    if (config_.curvature_denominator_epsilon <= 0.0) {
+    if (!std::isfinite(config_.curvature_denominator_epsilon) ||
+        config_.curvature_denominator_epsilon <= 0.0) {
         throw std::invalid_argument(
             "DifferentialFlatnessSolverConfig::curvature_denominator_epsilon "
             "must be positive");
@@ -35,7 +36,8 @@ void DifferentialFlatnessSolver::validateInputs(
         throw std::invalid_argument(
             "DifferentialFlatnessSolver input vectors must have the same size");
     }
-    if (vehicle_params.wheelbase <= 0.0) {
+    if (!std::isfinite(vehicle_params.wheelbase) ||
+        vehicle_params.wheelbase <= 0.0) {
         throw std::invalid_argument(
             "DifferentialFlatnessSolver requires positive wheelbase");
     }
@@ -63,21 +65,15 @@ void DifferentialFlatnessSolver::validateInputs(
 
 std::pair<double, double> DifferentialFlatnessSolver::computeSinglePoint(
     double x_d1, double x_d2, double x_d3, double y_d1, double y_d2,
-    double y_d3, double v, double wheelbase, double denominator_epsilon) const {
+    double y_d3, double v, double wheelbase, int direction_sign) const {
     // 参数速度模方，是曲率/曲率导数公式的公共分母
     const double speed_sq = x_d1 * x_d1 + y_d1 * y_d1;
-    // 对 (x'^2 + y'^2)^3 做死区保护
-    const double denom_cubed =
-        std::max(speed_sq * speed_sq * speed_sq, denominator_epsilon);
-    // 有向曲率分子：x'y'' - y'x''
+    // 两阶表达共用同一几何切向，正则性在调用前检查。
+    const double denom_cubed = speed_sq * speed_sq * speed_sq;
     const double curvature_numerator = x_d1 * y_d2 - y_d1 * x_d2;
-    // kappa = (x'y'' - y'x'') / (x'^2 + y'^2)^{3/2}
-    const double speed_sq_sqrt = std::sqrt(speed_sq);
-    const double denom_for_kappa =
-        std::max(speed_sq * speed_sq_sqrt, denominator_epsilon);
-    const double kappa = curvature_numerator / denom_for_kappa;
-    // 前轮偏角 delta = atan(kappa * L)
-    const double delta = std::atan(kappa * wheelbase);
+    const double kappa = curvature_numerator / (speed_sq * std::sqrt(speed_sq));
+    // 方向只乘在转角上，角速度中的v已带符号。
+    const double delta = std::atan(direction_sign * kappa * wheelbase);
     // dkappa/ds 的分子
     const double cross3 = x_d1 * y_d3 - y_d1 * x_d3;
     const double dot12 = x_d1 * x_d2 + y_d1 * y_d2;
@@ -97,13 +93,40 @@ DifferentialFlatnessResult DifferentialFlatnessSolver::computeFlatOutputs(
     const auto n_points = input.x.size();
     DifferentialFlatnessResult result;
     result.points.reserve(n_points);
+    int sign = input.direction_sign;
+    if (sign < -1 || sign > 1) {
+        throw std::invalid_argument("Invalid direction sign");
+    }
+    // 兼容未声明挡位的单段调用，停车点也使用同一侧方向。
+    for (double velocity : input.v) {
+        if (velocity == 0.0) {
+            continue;
+        }
+        if (velocity * sign < 0.0) {
+            throw std::invalid_argument("Velocity conflicts with direction");
+        }
+        sign = velocity > 0.0 ? 1 : -1;
+    }
+    if (sign == 0) {
+        const double projection =
+            input.x_d1.front() * std::cos(input.theta.front()) +
+            input.y_d1.front() * std::sin(input.theta.front());
+        sign = projection < 0.0 ? -1 : 1;
+    }
     result.success = true;
     result.status_msg = "OK: " + std::to_string(n_points) + " points computed";
     for (std::size_t i = 0; i < n_points; ++i) {
-        const auto [delta, delta_dot] = computeSinglePoint(
+        if (std::hypot(input.x_d1[i], input.y_d1[i]) <=
+            config_.curvature_denominator_epsilon) {
+            return {false, "Singular tangent at " + std::to_string(i), {}};
+        }
+        const auto [delta, delta_dot] = this->computeSinglePoint(
             input.x_d1[i], input.x_d2[i], input.x_d3[i], input.y_d1[i],
             input.y_d2[i], input.y_d3[i], input.v[i], vehicle_params.wheelbase,
-            config_.curvature_denominator_epsilon);
+            sign);
+        if (!std::isfinite(delta) || !std::isfinite(delta_dot)) {
+            return {false, "Non-finite steering at " + std::to_string(i), {}};
+        }
         TrajectoryPoint point(input.x[i], input.y[i], input.theta[i]);
         point.setV(input.v[i]);
         point.setA(input.a[i]);
@@ -117,7 +140,7 @@ DifferentialFlatnessResult DifferentialFlatnessSolver::computeFlatOutputs(
 DifferentialFlatnessResult DifferentialFlatnessSolver::solve(
     const DifferentialFlatnessInput& input,
     const VehicleParams& vehicle_params) const {
-    validateInputs(input, vehicle_params);
-    return computeFlatOutputs(input, vehicle_params);
+    this->validateInputs(input, vehicle_params);
+    return this->computeFlatOutputs(input, vehicle_params);
 }
 }  // namespace apa_post_processor

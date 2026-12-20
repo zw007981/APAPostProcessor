@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
+#include "../src/preprocessing/rest_motion.h"
 #include "preprocessing/speed_profile_planner.h"
 #include "vehicle/vehicle_params.h"
 
@@ -256,4 +258,118 @@ TEST(SpeedProfilePlannerTest, RestoresReverseDirectionSign) {
     }
 }
 
+// 直线前进和倒车段均从静止起步并停车。
+// 触发原因：零首加速度配左端离散曾导致起点无法起步。
+// 预期行为：首末步有限，常跃度积分还原速度和位移。
+TEST(SpeedProfilePlannerTest, IntegratesBothRestBoundaries) {
+    const auto input = MakeStraightInput(3.0, 0.05);
+    for (int sign : {1, -1}) {
+        const auto result = SpeedProfilePlanner({}).plan(
+            input, MakeVehicleParams(), std::vector<int>(input.s.size(), sign));
+        ASSERT_TRUE(result.success) << result.status_msg;
+        EXPECT_DOUBLE_EQ(result.v.front(), 0.0);
+        EXPECT_DOUBLE_EQ(result.v.back(), 0.0);
+        EXPECT_DOUBLE_EQ(result.a.front(), 0.0);
+        EXPECT_DOUBLE_EQ(result.a.back(), 0.0);
+        for (auto i : {std::size_t{0}, result.v.size() - 2}) {
+            const double dt = result.t[i + 1] - result.t[i];
+            EXPECT_GT(dt, 0.0);
+            EXPECT_LT(dt, 2.0);
+            const double a = result.a[i];
+            const double b = result.a[i + 1];
+            EXPECT_NEAR(result.v[i] + dt * (a + b) / 2.0, result.v[i + 1],
+                        1e-8);
+            EXPECT_NEAR(result.v[i] * dt + dt * dt * (2.0 * a + b) / 6.0,
+                        sign * 0.05, 1e-8);
+        }
+    }
+}
+
+// 3cm的两点短段从静止到静止。
+// 触发原因：速度和为零时分母保护会虚构长步。
+// 预期行为：起停时长有限，改变旧保护值不影响结果。
+TEST(SpeedProfilePlannerTest, ShortRestToRestDoesNotUseDenominatorFloor) {
+    auto config = MakeConfig();
+    const auto input = MakeStraightInput(0.03, 0.03);
+    const auto car = MakeVehicleParams();
+    const auto result = SpeedProfilePlanner(config).plan(input, car, {1, 1});
+    ASSERT_TRUE(result.success);
+    EXPECT_GT(result.t.back(), 0.0);
+    EXPECT_LT(result.t.back(), 2.0);
+    config.time_reintegration_epsilon = 0.02;
+    const auto other = SpeedProfilePlanner(config).plan(input, car, {1, 1});
+    ASSERT_TRUE(other.success);
+    EXPECT_EQ(result.t, other.t);
+}
+
+// 输入包含相同或无穷大的弧长。
+// 触发原因：无有效位移的网格不能用于时间恢复。
+// 预期行为：进入QP前拒绝输入。
+TEST(SpeedProfilePlannerTest, RejectsBrokenGrid) {
+    auto input = MakeStraightInput(1.0, 0.5);
+    const SpeedProfilePlanner planner({});
+    input.s[1] = 0.0;
+    EXPECT_THROW(planner.plan(input, MakeVehicleParams(), {1, 1, 1}),
+                 std::invalid_argument);
+    input.s[1] = std::numeric_limits<double>::infinity();
+    EXPECT_THROW(planner.plan(input, MakeVehicleParams(), {1, 1, 1}),
+                 std::invalid_argument);
+}
+
+// 相邻点方向相反，但未声明停车。
+// 触发原因：纵向速度连续换向必须经过零速。
+// 预期行为：拒绝缺少停车点的方向切换。
+TEST(SpeedProfilePlannerTest, RequiresAStopForDirectionChange) {
+    const auto input = MakeStraightInput(2.0, 0.5);
+    EXPECT_THROW(SpeedProfilePlanner({}).plan(input, MakeVehicleParams(),
+                                              {1, 1, -1, -1, -1}),
+                 std::invalid_argument);
+}
+
+// 场景为同一内部节点分别受零限速和显式停车约束。
+// 两者速度均为零，只有后者在QP中采用常跃度边界。
+// 两侧步长应匹配各自离散式，普通点的加速度保持梯形递推。
+TEST(SpeedProfilePlannerTest, DistinguishesSpeedCapFromDeclaredStop) {
+    constexpr std::size_t CENTER = 10;
+    auto input = MakeStraightInput(10.0, 0.5);
+    input.min_esdf_dist[CENTER] = 0.0;
+    const SpeedProfilePlanner planner(MakeConfig());
+    const auto vehicle = MakeVehicleParams();
+    for (int sign : {1, -1}) {
+        const std::vector<int> signs(input.s.size(), sign);
+        const auto capped = planner.plan(input, vehicle, signs);
+        const auto stopped = planner.plan(input, vehicle, signs, {CENTER});
+        ASSERT_TRUE(capped.success) << capped.status_msg;
+        ASSERT_TRUE(stopped.success) << stopped.status_msg;
+        ASSERT_DOUBLE_EQ(capped.v[CENTER], 0.0);
+        ASSERT_DOUBLE_EQ(stopped.v[CENTER], 0.0);
+        for (const auto i : {CENTER - 1, CENTER}) {
+            const double ds = input.s[i + 1] - input.s[i];
+            const double dt = capped.t[i + 1] - capped.t[i];
+            const double stop_dt = stopped.t[i + 1] - stopped.t[i];
+            EXPECT_NEAR(dt * std::abs(capped.v[i] + capped.v[i + 1]), 2.0 * ds,
+                        1e-10);
+            EXPECT_NEAR(stop_dt * std::abs(stopped.v[i] + stopped.v[i + 1]),
+                        3.0 * ds, 1e-10);
+            EXPECT_NEAR(capped.b[i + 1] - capped.b[i],
+                        ds * sign * (capped.a[i] + capped.a[i + 1]), 1e-3);
+        }
+    }
+}
+
+// 极短段反查弧长时，浮点舍入可能越过首末点。
+// 负的距离比例经立方根放大会使时间和速度偏离停车状态。
+// 两侧越界值应返回对应端点的时刻、零速和零加速度。
+TEST(RestMotionTest, ClampsRoundoffAtBothEnds) {
+    const auto motion = RestMotion::Build(0.03, 1.0, MakeVehicleParams(), 10.0);
+    for (double distance : {-1e-16, motion.length + 1e-16}) {
+        double time = 0.0;
+        double speed = 0.0;
+        double acceleration = 0.0;
+        motion.evaluate(distance, time, speed, acceleration);
+        EXPECT_DOUBLE_EQ(time, distance < 0.0 ? 0.0 : 4.0 * motion.h);
+        EXPECT_DOUBLE_EQ(speed, 0.0);
+        EXPECT_DOUBLE_EQ(acceleration, 0.0);
+    }
+}
 }  // namespace apa_post_processor

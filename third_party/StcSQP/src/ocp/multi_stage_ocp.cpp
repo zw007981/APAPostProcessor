@@ -7,6 +7,117 @@
 #include "../util/constants.h"
 
 namespace stc_SQP {
+namespace {
+// 通过实际声明的行数校验软行，重复与越界均拒绝。
+bool ValidRows(const std::vector<std::shared_ptr<Constraint>>& constraints,
+    const std::vector<SoftRow>& soft)
+{
+    int count = 0;
+    for (const auto& item : constraints) {
+        if (!item || item->ng() <= 0) {
+            return false;
+        }
+        count += item->ng();
+    }
+    std::vector<bool> seen(count, false);
+    for (const auto& row : soft) {
+        if (row.row < 0 || row.row >= count || seen[row.row] ||
+            !std::isfinite(row.quadratic) || !std::isfinite(row.linear) ||
+            row.quadratic < 0.0 || row.linear < 0.0) {
+            return false;
+        }
+        seen[row.row] = true;
+    }
+    return true;
+}
+
+// 只对非空盒求交，禁止单侧维度丢失或非法无穷。
+void Intersect(Vector& lo, Vector& hi, const Vector& lower, const Vector& upper)
+{
+    if (!lower.size() && !upper.size()) {
+        return;
+    }
+    if (lo.size() != lower.size() || hi.size() != upper.size() ||
+        !(lower.array() <= upper.array()).all() ||
+        (lower.array() == std::numeric_limits<double>::infinity()).any() ||
+        (upper.array() == -std::numeric_limits<double>::infinity()).any()) {
+        throw std::invalid_argument("Invalid node bounds");
+    }
+    lo = lo.cwiseMax(lower);
+    hi = hi.cwiseMin(upper);
+    if ((lo.array() > hi.array()).any()) {
+        throw std::invalid_argument("Empty node intersection");
+    }
+}
+}
+
+void StageSegment::addSoftConstraint(std::shared_ptr<Constraint> constraint,
+    double quadratic, double linear)
+{
+    if (!constraint || constraint->ng() <= 0) {
+        throw std::invalid_argument("Invalid soft constraint");
+    }
+    int offset = 0;
+    for (const auto& item : constraints) {
+        if (!item) {
+            throw std::invalid_argument("Null constraint");
+        }
+        offset += item->ng();
+    }
+    soft_rows.reserve(soft_rows.size() + constraint->ng());
+    for (int i = 0; i < constraint->ng(); ++i) {
+        soft_rows.push_back({offset + i, quadratic, linear});
+    }
+    constraints.push_back(std::move(constraint));
+}
+
+std::vector<double> StageSegment::times() const
+{
+    std::vector<double> grid(N + 1, 0.0);
+    for (int i = 0; i < N; ++i) {
+        grid[i + 1] = grid[i] + stepSize(i);
+        if (!std::isfinite(grid[i + 1]) || grid[i + 1] <= grid[i]) {
+            throw std::invalid_argument("Invalid cumulative stage time");
+        }
+    }
+    return grid;
+}
+
+std::vector<NodeBounds> MultiStageOCP::bounds() const
+{
+    std::vector<NodeBounds> result(totalSteps() + 1);
+    int start = 0;
+    for (const auto& segment : segments_) {
+        if (!segment.node_bounds.empty() && segment.node_bounds.size() != size_t(segment.N + 1)) {
+            throw std::invalid_argument("Expected N+1 node boxes");
+        }
+        for (int i = 0; i <= segment.N; ++i) {
+            auto& box = result[start + i];
+            if (i == 0 && start > 0) {
+                Intersect(box.x_min, box.x_max, segment.x_min, segment.x_max);
+            } else {
+                box.x_min = segment.x_min;
+                box.x_max = segment.x_max;
+            }
+            if (i < segment.N) {
+                box.u_min = segment.u_min;
+                box.u_max = segment.u_max;
+            }
+            if (!segment.node_bounds.empty()) {
+                const auto& node = segment.node_bounds[i];
+                Intersect(box.x_min, box.x_max, node.x_min, node.x_max);
+                Intersect(box.u_min, box.u_max, node.u_min, node.u_max);
+            }
+        }
+        start += segment.N;
+    }
+    if (terminal) {
+        auto& last = result.back();
+        Intersect(last.x_min, last.x_max, terminal->x_min, terminal->x_max);
+    }
+    return result;
+}
+
 double StageSegment::stepSize(int i) const {
     if (i < 0 || i >= N) {
         throw std::out_of_range("StageSegment::stepSize: index out of range");
@@ -198,17 +309,24 @@ bool MultiStageOCP::validate(std::string* reason) const {
             }
         }
     }
-    // 相邻段状态边界必须有非空交集，否则段间边界状态无可行域
-    for (size_t s = 1; s < segments_.size(); ++s) {
-        const auto& prev = segments_[s - 1];
-        const auto& next = segments_[s];
-        for (int i = 0; i < nx_expected; ++i) {
-            if (std::max(prev.x_min(i), next.x_min(i))
-                > std::min(prev.x_max(i), next.x_max(i))) {
-                set_reason("adjacent segment state bounds have no intersection");
+    if (terminal && (!ValidRows(terminal->constraints, terminal->soft_rows) ||
+            (terminal->p.size() != 0 && terminal->p.size() != STAGE_PARAM_DIM) ||
+            !terminal->p.allFinite())) {
+        set_reason("Invalid terminal rows or parameters");
+        return false;
+    }
+    try {
+        for (const auto& segment : segments_) {
+            if (!ValidRows(segment.constraints, segment.soft_rows)) {
+                set_reason("Invalid soft row declaration");
                 return false;
             }
+            segment.times();
         }
+        bounds();
+    } catch (const std::invalid_argument& e) {
+        set_reason(e.what());
+        return false;
     }
     set_reason("");
     return true;
@@ -265,10 +383,14 @@ MultiStageOCP MultiStageOCP::coarsen(int coarse_n, double coarse_dt) const {
     coarse_Ns[nseg - 1] = std::max(1, target_total - used);
 
     MultiStageOCP coarse_ocp;
+    coarse_ocp.terminal = terminal;
     for (int s = 0; s < nseg; ++s) {
         const auto& seg = segments_[s];
         const int coarse_N = coarse_Ns[s];
 
+        if (!seg.node_bounds.empty()) {
+            throw std::invalid_argument("Cannot coarsen fixed node bounds");
+        }
         StageSegment cseg = seg;
         cseg.N = coarse_N;
         cseg.dt = seg_time[s] / coarse_N;
@@ -278,9 +400,16 @@ MultiStageOCP MultiStageOCP::coarsen(int coarse_n, double coarse_dt) const {
         if (!seg.stage_params.empty()) {
             cseg.stage_params.clear();
             cseg.stage_params.reserve(coarse_N);
+            const auto times = seg.times();
             for (int j = 0; j < coarse_N; ++j) {
                 int orig_idx = 0;
-                if (coarse_N > 1) {
+                if (!seg.dt_array.empty()) {
+                    const double time = j * cseg.dt;
+                    orig_idx = static_cast<int>(std::lower_bound(times.begin(), times.end(), time) - times.begin());
+                    if (orig_idx > 0 && orig_idx <= seg.N && time - times[orig_idx - 1] < times[orig_idx] - time) {
+                        --orig_idx;
+                    }
+                } else if (coarse_N > 1) {
                     orig_idx = static_cast<int>(std::round(
                         j * static_cast<double>(seg.N - 1) / (coarse_N - 1)));
                 }

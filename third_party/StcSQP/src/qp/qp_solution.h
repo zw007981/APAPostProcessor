@@ -13,7 +13,7 @@ struct QPSolution {
         x.assign(N + 1, Vector::Zero(nx));
         u.assign(N, Vector::Zero(nu));
         if (ns_per_stage > 0) {
-            // 当前普通约束仅存在于 k = 0..N-1，终端阶段不分配松弛变量
+            // 旧同构布局只分配运行步，逐节点布局由后端按实际长度调整。
             s.assign(N, Vector::Zero(ns_per_stage));
         } else {
             s.clear();

@@ -29,6 +29,12 @@ public:
         Matrix A(nx(), nx()), B(nx(), nu());
         discretizeAndLinearize(x, u, dt, v_sign, x_next, A, B);
     }
+    // 以base为原点的局部状态差，回缩该差应还原target。
+    // 打靶缺陷按预测减打靶计算，target传预测状态，base传下一打靶状态。
+    virtual Vector difference(const Vector& target, const Vector& base) const
+    {
+        return target - base;
+    }
     // 流形更新：x_new = x ⊕ (alpha * delta)。
     // 默认实现为欧氏空间相加；含 theta 的模型必须重写，对 theta 维度调用 so2::Retract。
     virtual void retract(const Vector& x, double alpha, const Vector& delta,

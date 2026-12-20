@@ -138,29 +138,36 @@ TEST(PostProcessorMincoThetaSTest, DoesNotMutateMincoThetaSConfig) {
     EXPECT_DOUBLE_EQ(minco_theta_s_config.max_velocity, 1.5);
 }
 
-// 先跑一次 NMPC 路径（max_iter=0 强制回退），再跑 MINCO_THETA_S 路径，最后再跑
-// NMPC 路径：两次 NMPC 结果必须完全一致，且 NMPC 配置对象未被触碰。
+// 在另一条算法前后对照正常交付和无有效候选两条路径。
 TEST(PostProcessorMincoThetaSTest, MincoThetaSPathDoesNotInterfereWithNmpcPath) {
     const auto vehicle_params = MakeVehicleParams();
     const auto footprint = MakeFootprintModel(vehicle_params);
     const auto esdf_map = MakeLargeEmptyEsdfMap();
     const PostProcessor processor(vehicle_params, footprint, esdf_map);
-    NMPCConfig nmpc_config;
-    nmpc_config.max_iter = 0;  // 强制 NMPC 失败，走确定性的预处理回退分支
-    nmpc_config.use_static_corridor = false;
     const auto path = BuildStraightPath(5.0);
-    const auto before = processor.optimize(path, nmpc_config);
-    ASSERT_TRUE(before.success);
-    const auto minco_theta_s_result = processor.optimizeMincoThetaS(path, MincoThetaSConfig{});
-    ASSERT_TRUE(minco_theta_s_result.success) << minco_theta_s_result.message;
-    const auto after = processor.optimize(path, nmpc_config);
-    ASSERT_TRUE(after.success);
+    NMPCConfig config;
+    config.use_static_corridor = false;
+    auto disabled = config;
+    disabled.max_iter = 0;
+    const auto before = processor.optimize(path, config);
+    const auto rejected = processor.optimize(path, disabled);
+    ASSERT_TRUE(before.success) << before.message;
+    ASSERT_FALSE(rejected.success);
+    ASSERT_FALSE(rejected.nmpc_report.at("reference").at("passed"));
+    const auto minco = processor.optimizeMincoThetaS(path, MincoThetaSConfig{});
+    ASSERT_TRUE(minco.success) << minco.message;
+    const auto after = processor.optimize(path, config);
+    const auto again = processor.optimize(path, disabled);
+    ASSERT_TRUE(after.success) << after.message;
     EXPECT_EQ(before.message, after.message);
     EXPECT_EQ(before.final_maneuvers, after.final_maneuvers);
     EXPECT_DOUBLE_EQ(before.final_length, after.final_length);
-    // NMPC 配置对象未被 MINCO_THETA_S 路径触碰
-    EXPECT_EQ(nmpc_config.max_iter, 0);
-    EXPECT_FALSE(nmpc_config.use_static_corridor);
+    EXPECT_EQ(before.nmpc_report.at("controls"), after.nmpc_report.at("controls"));
+    EXPECT_FALSE(again.success);
+    EXPECT_TRUE(again.optimized_trajectory.empty());
+    EXPECT_EQ(rejected.nmpc_report.at("reference"), again.nmpc_report.at("reference"));
+    EXPECT_EQ(disabled.max_iter, 0);
+    EXPECT_FALSE(config.use_static_corridor);
 }
 
 // ============================================================

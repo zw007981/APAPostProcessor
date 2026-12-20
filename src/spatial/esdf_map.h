@@ -66,7 +66,8 @@ class ESDFMap {
           size_(other.size_),
           origin_(other.origin_),
           cell_data_(other.cell_data_),
-          distance_data_(other.distance_data_) {
+          distance_data_(other.distance_data_),
+          occupancy_(other.occupancy_) {
         out_of_map_queries_.store(
             other.out_of_map_queries_.load(std::memory_order_relaxed),
             std::memory_order_relaxed);
@@ -81,6 +82,7 @@ class ESDFMap {
             origin_ = other.origin_;
             cell_data_ = other.cell_data_;
             distance_data_ = other.distance_data_;
+            occupancy_ = other.occupancy_;
             out_of_map_queries_.store(
                 other.out_of_map_queries_.load(std::memory_order_relaxed),
                 std::memory_order_relaxed);
@@ -95,7 +97,8 @@ class ESDFMap {
           size_(other.size_),
           origin_(other.origin_),
           cell_data_(std::move(other.cell_data_)),
-          distance_data_(std::move(other.distance_data_)) {
+          distance_data_(std::move(other.distance_data_)),
+          occupancy_(std::move(other.occupancy_)) {
         out_of_map_queries_.store(
             other.out_of_map_queries_.load(std::memory_order_relaxed),
             std::memory_order_relaxed);
@@ -110,6 +113,7 @@ class ESDFMap {
             origin_ = other.origin_;
             cell_data_ = std::move(other.cell_data_);
             distance_data_ = std::move(other.distance_data_);
+            occupancy_ = std::move(other.occupancy_);
             out_of_map_queries_.store(
                 other.out_of_map_queries_.load(std::memory_order_relaxed),
                 std::memory_order_relaxed);
@@ -118,6 +122,8 @@ class ESDFMap {
     }
     // 查询符号距离与梯度（图外语义见类注释的边界契约）
     std::pair<double, Eigen::Vector2d> getDistAndGrad(double x, double y) const;
+    // 对距离本身求导，单元边界按右侧单元，图外保留切向变化。
+    std::pair<double, Eigen::Vector2d> getDistAndDerivative(double x, double y) const;
     // 批量查询符号距离与梯度
     void getDistAndGradBatch(const double* xs, const double* ys, int n,
                              double* dists_out, double* grad_x_out,
@@ -144,6 +150,11 @@ class ESDFMap {
     int getHeight() const { return height_; }
     // 地图原点
     Position getOrigin() const { return origin_; }
+    // 原始占据格不含距离场人工外圈，车身扫掠按完整方格检查。
+    bool rawOccupied(int row, int col) const {
+        return row < 0 || col < 0 || row >= height_ || col >= width_ ||
+               occupancy_[this->getIndex(row, col)] != 0;
+    }
     // 从整格距离的符号恢复占据（包含已标占的外圈）。
     bool isOccupiedCell(int row, int col) const {
         return row < 0 || col < 0 || row >= height_ || col >= width_ ||
@@ -210,6 +221,8 @@ class ESDFMap {
     std::vector<ESDFCell> cell_data_;
     // 紧凑距离缓存（供 getDist 高效访问）
     std::vector<PhysicalDist> distance_data_;
+    // 原始栅格占据，保留构造时的完整碰撞几何。
+    std::vector<uint8_t> occupancy_;
     // 越界查询计数（L8.5）：查询路径可多线程并行（批量/OMP），必须原子
     mutable std::atomic<std::size_t> out_of_map_queries_{0};
 };

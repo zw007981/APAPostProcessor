@@ -260,18 +260,34 @@ TEST(StaticCorridorBuilderTest, NumericalStabilityAtExtremeDistances) {
     }
 }
 
-// 非平凡梯度场景：障碍物位于 (0,1)，车辆在 (2,0)，要求法向量的 x、y
-// 分量均非零。
+// 在远离地图边界的斜向障碍旁，对每个外圆单独差分。
+// 地图外圈是占据行，沿外圈的真实切向导数允许为零。
 TEST(StaticCorridorBuilderTest, NonTrivialGradientDirection) {
     const StaticCorridorBuilder builder(MakeConfig());
     const VehicleFootprintModel model = MakeSimpleFootprintModel();
-    const GridMap grid_map(1.0, 5, 5, Position{0.0, 0.0}, {Position{0.0, 1.0}});
+    const GridMap grid_map(1.0, 30, 30, Position{-10, -10}, {Position{0, 1}});
     const ESDFMap esdf_map(grid_map);
-    const std::vector<TrajectoryPoint> z_ref = {MakePathPoint(2.0, 0.0, 0.0)};
+    const std::vector<TrajectoryPoint> z_ref = {MakePathPoint(2.22, -0.35, 0.1)};
     const auto result = builder.build(z_ref, esdf_map, model);
-    EXPECT_TRUE(result.success);
+    ASSERT_TRUE(result.success);
+    const auto centers = vehicle_circle_geometry::ExtractLocalCircleCenters(
+        model, CircleType::OUTER);
+    ASSERT_EQ(result.constraints.size(), centers.size());
     for (const auto& c : result.constraints) {
-        // 法向量应同时包含 x、y 分量（障碍物在斜上方）
+        const auto& local = centers.at(c.circle_idx);
+        const auto distance = [&](double x, double y, double theta) {
+            return esdf_map.getDist(
+                x + local.x() * std::cos(theta) - local.y() * std::sin(theta),
+                y + local.x() * std::sin(theta) + local.y() * std::cos(theta));
+        };
+        const Eigen::Vector3d pose{2.22, -0.35, 0.1};
+        for (int i = 0; i < 3; ++i) {
+            const Eigen::Vector3d plus = pose + 1e-6 * Eigen::Vector3d::Unit(i);
+            const Eigen::Vector3d minus = pose - 1e-6 * Eigen::Vector3d::Unit(i);
+            const double diff = distance(plus(0), plus(1), plus(2)) -
+                                distance(minus(0), minus(1), minus(2));
+            EXPECT_NEAR(c.c(i), -diff / 2e-6, 1e-7);
+        }
         EXPECT_NE(c.c(0), 0.0);
         EXPECT_NE(c.c(1), 0.0);
         EXPECT_DOUBLE_EQ(c.c(3), 0.0);

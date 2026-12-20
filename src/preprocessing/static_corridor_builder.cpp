@@ -157,9 +157,9 @@ StaticCorridorBuilderResult StaticCorridorBuilder::build(
                 point.x + cos_theta * local_x - sin_theta * local_y;
             const double cy =
                 point.y + sin_theta * local_x + cos_theta * local_y;
-            const auto [dist_ref, grad] = esdf_map.getDistAndGrad(cx, cy);
+            const auto [dist_ref, grad] = esdf_map.getDistAndDerivative(cx, cy);
             // 校验 ESDF 返回值
-            if (!std::isfinite(dist_ref) || !grad.allFinite() ||
+            if (!esdf_map.inMap(cx, cy) || !std::isfinite(dist_ref) || !grad.allFinite() ||
                 grad.norm() < kMinValidGradientNorm) {
 #pragma omp critical
                 {

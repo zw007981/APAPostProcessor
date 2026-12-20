@@ -9,7 +9,7 @@
 namespace apa_post_processor {
 // 微分平坦解析补全器配置。
 struct DifferentialFlatnessSolverConfig {
-    // 曲率分母死区保护下限，避免浮点溢出
+    // 参数切向模长下限，低于此值拒绝反演
     double curvature_denominator_epsilon = 1e-6;
 };
 
@@ -39,6 +39,8 @@ struct DifferentialFlatnessInput {
     std::vector<double> a;
     // 物理时间戳 t (s)
     std::vector<double> t;
+    // 整段行驶方向，零表示从非零速度推断
+    int direction_sign = 0;
 };
 
 // 微分平坦解析补全结果。
@@ -67,10 +69,11 @@ class DifferentialFlatnessSolver {
         const DifferentialFlatnessInput& input,
         const VehicleParams& vehicle_params) const;
     // 对单个点执行微分平坦公式
-    std::pair<double, double> computeSinglePoint(
-        double x_d1, double x_d2, double x_d3, double y_d1, double y_d2,
-        double y_d3, double v, double wheelbase,
-        double denominator_epsilon) const;
+    std::pair<double, double> computeSinglePoint(double x_d1, double x_d2,
+                                                 double x_d3, double y_d1,
+                                                 double y_d2, double y_d3,
+                                                 double v, double wheelbase,
+                                                 int direction_sign) const;
 
    protected:
     DifferentialFlatnessSolverConfig config_;

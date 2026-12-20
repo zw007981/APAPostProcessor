@@ -61,6 +61,8 @@ struct BSplineSmootherConfig {
     double lbfgs_wolfe = 0.9;
     // 弧长重参数化表参数步长
     double arc_length_table_step = 0.001;
+    // 七维管线需要短段也保持两端车头方向
+    bool fix_short_tangents = false;
 };
 
 // 四次 B 样条平滑器。

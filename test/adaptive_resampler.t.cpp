@@ -94,8 +94,8 @@ AdaptiveResamplerSegmentInput MakeStraightSegmentFromPose(
     segment.dense_points.reserve(n_points);
     for (std::size_t i = 0; i < n_points; ++i) {
         const double s = std::min(static_cast<double>(i) * step, length);
-        const double x = start_x + s * std::cos(theta);
-        const double y = start_y + s * std::sin(theta);
+        const double x = start_x + direction_sign * s * std::cos(theta);
+        const double y = start_y + direction_sign * s * std::sin(theta);
         TrajectoryPoint point(x, y, theta);
         point.setV(static_cast<double>(direction_sign) * 0.5);
         point.setA(0.0);
@@ -184,12 +184,27 @@ std::vector<AdaptiveResamplerSegmentInput> MakeContinuousTwoSegmentManeuver(
     const double end_x = 3.0 * std::cos(first_delta);
     const double end_y = 3.0 * std::sin(first_delta);
     segments[1] = MakeStraightSegmentFromPose(
-        end_x, end_y, /*theta=*/second_delta, /*length=*/3.0,
+        end_x, end_y, /*theta=*/first_delta, /*length=*/3.0,
         /*step=*/0.05, /*direction_sign=*/-1, [](std::size_t) { return 10.0; });
     for (auto& pt : segments[1].states) {
         pt.setDelta(second_delta);
     }
+    segments[0].states.front().setV(0.0);
+    segments[0].states.back().setV(0.0);
+    segments[1].states.front().setV(0.0);
+    segments[1].states.back().setV(0.0);
     return segments;
+}
+
+// 同向匀速段首尾共用同一状态。
+void ConnectSegments(std::vector<AdaptiveResamplerSegmentInput>& segments) {
+    double offset = 0.0;
+    for (auto& segment : segments) {
+        for (auto& point : segment.states) {
+            point.x += offset;
+        }
+        offset = segment.states.back().x;
+    }
 }
 
 // 计算最终序列中相邻点之间的物理距离，用于验证 delta_t 语义。
@@ -226,21 +241,19 @@ TEST(AdaptiveResamplerTest, DistributesQuotaWithLowerBoundAndNormalization) {
         /*length=*/2.0, /*step=*/0.05, /*direction_sign=*/1,
         [](std::size_t) { return 10.0; }));
 
+    ConnectSegments(segments);
     const auto result = resampler.resample(segments, vehicle_params);
 
     EXPECT_TRUE(result.success) << result.status_msg;
     ASSERT_FALSE(result.points.empty());
     EXPECT_LE(result.final_dimension, config.n_max_pool);
     EXPECT_EQ(static_cast<int>(result.points.size()), result.final_dimension);
-    // 测试中使用三段独立直线，段间不连续，因此 delta_t 数量为
-    // final_dimension - num_segments；连续真实数据下应为 final_dimension - 1。
-    EXPECT_EQ(static_cast<int>(result.delta_t.size()),
-              result.final_dimension - static_cast<int>(segments.size()));
+    EXPECT_EQ(result.delta_t.size() + 1, result.points.size());
 }
 
-// 短段退化路径：弧长低于阈值的段直接线性插值给 2 个点。
-// 触发原因：避免超短段强行走信息密度重采样导致数值病态。
-// 预期行为：最终序列包含退化段的 2 个端点，不触发崩溃。
+// 两段常速行驶之间夹有3cm短段。
+// 触发原因：按弧长舍入配额时短段可能分不到采样点。
+// 预期行为：整段重采样成功且不超过预算。
 TEST(AdaptiveResamplerTest, FallsBackToLinearInterpolationForShortSegment) {
     const auto vehicle_params = MakeVehicleParams();
     const auto config = MakeConfig();
@@ -257,6 +270,7 @@ TEST(AdaptiveResamplerTest, FallsBackToLinearInterpolationForShortSegment) {
         /*length=*/3.0, /*step=*/0.05, /*direction_sign=*/1,
         [](std::size_t) { return 10.0; }));
 
+    ConnectSegments(segments);
     const auto result = resampler.resample(segments, vehicle_params);
 
     EXPECT_TRUE(result.success) << result.status_msg;
@@ -363,7 +377,7 @@ TEST(AdaptiveResamplerTest, InjectsCuspPaddingWithZeroVelocity) {
     bool found_padding = false;
     for (std::size_t i = 1; i + 1 < result.points.size(); ++i) {
         if (std::abs(result.points[i].getV()) < 1e-6 &&
-            std::abs(result.points[i - 1].getV()) < 1e-6) {
+            std::abs(result.points[i + 1].getV()) < 1e-6) {
             found_padding = true;
             EXPECT_NEAR(result.points[i].getA(), 0.0, 1e-6);
             EXPECT_GT(result.delta_t[i], 0.0);
@@ -391,6 +405,7 @@ TEST(AdaptiveResamplerTest, InjectsStartSteerAlignmentPaddingWhenNeeded) {
         pt.setDelta(0.0);
     }
 
+    segment.states.front().setV(0.0);
     // 默认 initial_steer_angle = 0.0，与第一段 delta 一致，不应注入补丁
     const auto result_no_pad = resampler.resample(
         std::vector<AdaptiveResamplerSegmentInput>{segment}, vehicle_params);
@@ -417,11 +432,9 @@ TEST(AdaptiveResamplerTest, InjectsStartSteerAlignmentPaddingWhenNeeded) {
     EXPECT_TRUE(found_start_padding);
 }
 
-// 内存越界兆底：构造补丁点超多的极端场景，验证两级兜底均触发且最终
-// N_final <= N_max_pool，同时压缩后的补丁仍覆盖完整转向角度。
-// 触发原因：V 型掉头等极端换挡可能一次性需要数十个补丁点，必须保证不崩溃。
-// 预期行为：success=true，最终维度 <= n_max_pool，第一段末尾 delta 与第二段
-// 开头 delta 的过渡在最终序列中仍覆盖完整范围。
+// 换向角差较大且转速较低。
+// 触发原因：长驻留的匀速段细分可能耗尽点数预算。
+// 预期行为：保留转向起止角和完整网格，点数不超限。
 TEST(AdaptiveResamplerTest, EnforcesDimensionLimitUnderExtremeCusp) {
     const auto vehicle_params = MakeVehicleParams();
     auto config = MakeConfig();
@@ -431,9 +444,9 @@ TEST(AdaptiveResamplerTest, EnforcesDimensionLimitUnderExtremeCusp) {
     config.steer_safe_rate_ratio = 0.1;  // 故意降低等效角速度，增加补丁点数
     AdaptiveResampler resampler(config);
 
-    // 两段之间 delta 差接近 180°，制造极大补丁需求
-    const double first_delta = 0.8;
-    const double second_delta = -0.8;
+    // 低转速和大角差产生长驻留
+    const double first_delta = 0.55;
+    const double second_delta = -0.55;
     const auto segments =
         MakeContinuousTwoSegmentManeuver(first_delta, second_delta);
     const auto result = resampler.resample(segments, vehicle_params);
@@ -459,40 +472,24 @@ TEST(AdaptiveResamplerTest, EnforcesDimensionLimitUnderExtremeCusp) {
     EXPECT_GT(max_delta_in_padding, first_delta - 0.1);
 }
 
-// 角度插值跨越 ±π 边界：验证 interpolateAngle 走最短路径而非绕远。
-// 触发原因：航向角/前轮偏角具有 2π 周期性，方向反转场景常见。
-// 预期行为：从 3.1 rad 过渡到 -3.0 rad 的补丁段 delta 单调走最短路径。
+// 相邻段以±π表示同一车头方向。
+// 触发原因：航向跨切口时等价，转角仍受机械限位约束。
+// 预期行为：允许该接缝，拒绝越界的初始转角。
 TEST(AdaptiveResamplerTest, HandlesAngleWrappingAcrossPiBoundary) {
-    const auto vehicle_params = MakeVehicleParams();
-    const auto config = MakeConfig();
-    AdaptiveResampler resampler(config);
-
-    const double first_delta = 3.1;
-    const double second_delta = -3.0;
-    const auto segments =
-        MakeContinuousTwoSegmentManeuver(first_delta, second_delta);
-    const auto result = resampler.resample(segments, vehicle_params);
-
-    EXPECT_TRUE(result.success) << result.status_msg;
-    EXPECT_EQ(static_cast<int>(result.delta_t.size()),
-              result.final_dimension - 1);
-
-    // 补丁区 v=0 的连续点列中，delta 应单调变化
-    bool found_padding = false;
-    for (std::size_t i = 1; i + 1 < result.points.size(); ++i) {
-        if (std::abs(result.points[i].getV()) < 1e-6 &&
-            std::abs(result.points[i - 1].getV()) < 1e-6) {
-            found_padding = true;
-            const double delta_prev = result.points[i - 1].getDelta();
-            const double delta_curr = result.points[i].getDelta();
-            // 相邻补丁点 delta 差值符号应一致且不超过 π
-            const double diff =
-                std::remainder(delta_curr - delta_prev, 2.0 * PI);
-            EXPECT_GT(std::abs(diff), 0.0);
-            EXPECT_LE(std::abs(diff), PI);
-        }
+    const auto car = MakeVehicleParams();
+    auto segments = MakeContinuousTwoSegmentManeuver(0.0, 0.0);
+    for (auto& point : segments[0].states) {
+        point.theta = PI;
     }
-    EXPECT_TRUE(found_padding);
+    for (auto& point : segments[1].states) {
+        point.theta = -PI;
+    }
+    const auto grid = AdaptiveResampler({}).resample(segments, car);
+    ASSERT_TRUE(grid.success) << grid.status_msg;
+    for (const auto& point : grid.points) {
+        EXPECT_NEAR(std::abs(point.theta), PI, 1e-12);
+    }
+    EXPECT_FALSE(AdaptiveResampler({}).resample(segments, car, 3.1).success);
 }
 
 // CDF 退化场景：密度函数全零时（所有圆 dist 极大且 delta=0），
@@ -535,11 +532,11 @@ TEST(AdaptiveResamplerTest, HandlesFullyDegeneratedSegments) {
             [](std::size_t) { return 10.0; }));
     }
 
+    ConnectSegments(segments);
     const auto result = resampler.resample(segments, vehicle_params);
-
-    EXPECT_TRUE(result.success) << result.status_msg;
+    ASSERT_TRUE(result.success) << result.status_msg;
+    EXPECT_EQ(result.points.size(), result.delta_t.size() + 1);
     EXPECT_LE(result.final_dimension, config.n_max_pool);
-    EXPECT_EQ(static_cast<int>(result.points.size()), result.final_dimension);
 }
 
 // 非法输入：states 与 dense_points 长度不匹配应在入口抛出异常。
@@ -581,4 +578,228 @@ TEST(AdaptiveResamplerTest, RejectsMissingStateDerivatives) {
         std::invalid_argument);
 }
 
+// 从零转角对齐到0.16rad、小负角或零。
+// 触发原因：旧版丢掉了首个转向步和初始状态。
+// 预期行为：逐步积分满足启停限值，零角差无额外耗时。
+TEST(AdaptiveResamplerTest, IntegratesSteerFromRealInitialState) {
+    const auto car = MakeVehicleParams();
+    for (double target : {0.16, -0.02, 0.0}) {
+        auto segment =
+            MakeStraightSegment(0.6, 0.6, 1, [](std::size_t) { return 10.0; });
+        for (auto& point : segment.states) {
+            point.setV(0.0);
+            point.setDelta(target);
+        }
+        const auto result = AdaptiveResampler({}).resample({segment}, car);
+        ASSERT_TRUE(result.success) << result.status_msg;
+        ASSERT_EQ(result.points.size(), result.delta_t.size() + 1);
+        EXPECT_DOUBLE_EQ(result.points.front().getDelta(), 0.0);
+        EXPECT_DOUBLE_EQ(result.points.front().getDeltaDot(), 0.0);
+        double elapsed = 0.0;
+        std::size_t i = 0;
+        for (; i < result.delta_t.size() && result.points[i + 1].x == 0.0;
+             ++i) {
+            const double dt = result.delta_t[i];
+            const auto& start = result.points[i];
+            const auto& end = result.points[i + 1];
+            ASSERT_GT(dt, 0.0);
+            elapsed += dt;
+            EXPECT_DOUBLE_EQ(end.getV(), 0.0);
+            EXPECT_DOUBLE_EQ(end.getA(), 0.0);
+            EXPECT_LE(std::abs(end.getDeltaDot()), 0.32 + 1e-12);
+            EXPECT_LE(std::abs(end.getDeltaDot() - start.getDeltaDot()),
+                      5.0 * dt + 1e-12);
+            EXPECT_NEAR(end.getDelta() - start.getDelta(),
+                        0.5 * dt * (start.getDeltaDot() + end.getDeltaDot()),
+                        1e-12);
+        }
+        EXPECT_NEAR(result.points[i].getDelta(), target, 1e-12);
+        EXPECT_NEAR(result.points[i].getDeltaDot(), 0.0, 1e-12);
+        EXPECT_GE(elapsed, std::abs(target) / 0.32 - 1e-12);
+        if (target == 0.0) {
+            EXPECT_DOUBLE_EQ(elapsed, 0.0);
+        }
+        ASSERT_LT(i, result.delta_t.size());
+        EXPECT_GT(result.points[i + 1].getV(), 0.0);
+    }
+}
+
+// 换向时两侧位置或车头方向不一致。
+// 触发原因：静止打轮不能连接不同车身位姿。
+// 预期行为：有无角差均应拒绝。
+TEST(AdaptiveResamplerTest, RejectsDisconnectedSeams) {
+    const auto car = MakeVehicleParams();
+    for (double target : {0.0, 0.2}) {
+        auto segments = MakeTwoSegmentManeuver(0.0, target);
+        segments.front().states.back().setV(0.0);
+        segments.back().states.front().setV(0.0);
+        EXPECT_FALSE(AdaptiveResampler({}).resample(segments, car).success);
+        segments = MakeContinuousTwoSegmentManeuver(0.0, target);
+        segments[1].states.front().theta += 0.01;
+        EXPECT_FALSE(AdaptiveResampler({}).resample(segments, car).success);
+    }
+}
+
+// 对比保持转角、禁止打轮与两种允许打轮的换挡。
+// 触发原因：换挡和转向有各自的时间需求。
+// 预期行为：保持角驻留一步，禁用时拒绝角差，并行取大、串行相加。
+TEST(AdaptiveResamplerTest, SeparatesGearAndSteeringTime) {
+    auto config = MakeConfig();
+    config.shift_duration = 1.0;
+    config.allow_stationary_steering = false;
+    config.parallel_shift = false;
+    const auto car = MakeVehicleParams();
+    const auto aligned = MakeContinuousTwoSegmentManeuver(0.0, 0.0);
+    const auto shift = AdaptiveResampler(config).resample(aligned, car);
+    ASSERT_TRUE(shift.success) << shift.status_msg;
+    ASSERT_EQ(shift.delta_t.size(), shift.interval_directions.size());
+    EXPECT_EQ(std::count(shift.interval_directions.begin(),
+                         shift.interval_directions.end(), 0),
+              1);
+    const auto turn = MakeContinuousTwoSegmentManeuver(0.0, 0.16);
+    EXPECT_FALSE(AdaptiveResampler(config).resample(turn, car).success);
+    EXPECT_FALSE(
+        AdaptiveResampler(config).resample(aligned, car, 0.16).success);
+    config.allow_stationary_steering = true;
+    for (bool parallel : {true, false}) {
+        config.parallel_shift = parallel;
+        const auto result = AdaptiveResampler(config).resample(turn, car);
+        ASSERT_TRUE(result.success) << result.status_msg;
+        ASSERT_EQ(result.delta_t.size(), result.interval_directions.size());
+        double duration = 0.0;
+        for (std::size_t k = 0; k < result.delta_t.size(); ++k) {
+            if (result.interval_directions[k] != 0) {
+                continue;
+            }
+            duration += result.delta_t[k];
+            EXPECT_DOUBLE_EQ(result.points[k].x, result.points[k + 1].x);
+            EXPECT_DOUBLE_EQ(result.points[k].getV(), 0.0);
+            EXPECT_DOUBLE_EQ(result.points[k + 1].getV(), 0.0);
+        }
+        EXPECT_NEAR(duration, parallel ? 1.0 : 1.564, 1e-10);
+    }
+}
+
+// 两条3cm短段在换向点相连。
+// 触发原因：删掉任一跃度切换点会破坏位移积分。
+// 预期行为：八点可复演两段运动及换挡，七点明确失败。
+TEST(AdaptiveResamplerTest, PreservesShortLegsUnderBudget) {
+    auto config = MakeConfig();
+    config.n_max_pool = 8;
+    std::vector<AdaptiveResamplerSegmentInput> legs;
+    legs.reserve(2);
+    for (int sign : {1, -1}) {
+        auto leg = MakeStraightSegmentFromPose(
+            sign == 1 ? 0.0 : 0.03, 0.0, 0.0, 0.03, 0.03, sign,
+            [](std::size_t) { return 10.0; });
+        for (auto& state : leg.states) {
+            state.setV(0.0);
+        }
+        legs.push_back(std::move(leg));
+    }
+    const auto grid =
+        AdaptiveResampler(config).resample(legs, MakeVehicleParams());
+    ASSERT_TRUE(grid.success) << grid.status_msg;
+    ASSERT_EQ(grid.points.size(), 8U);
+    ASSERT_EQ(grid.delta_t.size(), 7U);
+    EXPECT_EQ(grid.interval_directions,
+              (std::vector<int>{1, 1, 1, 0, -1, -1, -1}));
+    for (std::size_t k = 0; k < grid.delta_t.size(); ++k) {
+        const auto& p = grid.points[k];
+        const auto& q = grid.points[k + 1];
+        const double dt = grid.delta_t[k];
+        EXPECT_GT(dt, 0.0);
+        EXPECT_NEAR(p.getV() + dt * (p.getA() + q.getA()) / 2.0, q.getV(),
+                    1e-12);
+        EXPECT_NEAR(
+            p.x + dt * p.getV() + dt * dt * (2.0 * p.getA() + q.getA()) / 6.0,
+            q.x, 1e-12);
+    }
+    --config.n_max_pool;
+    const auto fail =
+        AdaptiveResampler(config).resample(legs, MakeVehicleParams());
+    EXPECT_FALSE(fail.success);
+    EXPECT_NE(fail.status_msg.find("n_max_pool"), std::string::npos);
+    EXPECT_TRUE(fail.points.empty());
+}
+
+// 三角形转速曲线恰好用满六点预算。
+// 触发原因：峰值开方后的舍入曾产生额外匀速步。
+// 预期行为：仅保留两个等时转向步，拒绝非有限弧长。
+TEST(AdaptiveResamplerTest, TriangularTurnHasExactlyTwoPhases) {
+    auto segment =
+        MakeStraightSegment(0.6, 0.6, 1, [](std::size_t) { return 10.0; });
+    for (auto& point : segment.states) {
+        point.setV(0.0);
+        point.setDelta(-0.01514753898653233);
+    }
+    auto config = MakeConfig();
+    config.n_max_pool = 6;
+    const auto grid =
+        AdaptiveResampler(config).resample({segment}, MakeVehicleParams());
+    ASSERT_TRUE(grid.success) << grid.status_msg;
+    ASSERT_EQ(grid.delta_t.size(), 5U);
+    EXPECT_DOUBLE_EQ(grid.delta_t[0], grid.delta_t[1]);
+    EXPECT_DOUBLE_EQ(grid.points[2].getDeltaDot(), 0.0);
+    segment.dense_points.front().s = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(
+        AdaptiveResampler(config).resample({segment}, MakeVehicleParams()),
+        std::invalid_argument);
+}
+
+// 外部时刻递增，行驶段所有速度为零。
+// 触发原因：时间戳本身无法解释正向位移。
+// 预期行为：拒绝带内部静止点的行驶段。
+TEST(AdaptiveResamplerTest, RejectsInconsistentTimedMotion) {
+    auto segment =
+        MakeStraightSegment(0.3, 0.1, 1, [](std::size_t) { return 10.0; });
+    for (auto& point : segment.states) {
+        point.setV(0.0);
+    }
+    segment.times = {0.0, 0.1, 0.2, 0.3};
+    EXPECT_FALSE(
+        AdaptiveResampler({}).resample({segment}, MakeVehicleParams()).success);
+}
+
+// 禁止停车打轮，接缝两侧仅有舍入量级角差。
+// 触发原因：直接比较浮点角度会误判为需要转向。
+// 预期行为：允许换挡，驻留期间保持入侧转角。
+TEST(AdaptiveResamplerTest, HoldsSteeringAcrossRoundoff) {
+    auto config = MakeConfig();
+    config.allow_stationary_steering = false;
+    const auto legs = MakeContinuousTwoSegmentManeuver(0.1, 0.1 + 1e-14);
+    const auto result =
+        AdaptiveResampler(config).resample(legs, MakeVehicleParams(), 0.1);
+    ASSERT_TRUE(result.success) << result.status_msg;
+    for (std::size_t i = 0; i < result.delta_t.size(); ++i) {
+        if (result.interval_directions[i] == 0) {
+            EXPECT_DOUBLE_EQ(result.points[i].getDelta(),
+                             result.points[i + 1].getDelta());
+        }
+    }
+}
+
+// 两点起停段可由调用方提供时钟，也可仅提供几何。
+// 无时钟时缺少逐点限速，默认取两挡速度上限的较小值。
+// 给定时钟时必须保留速度规划时长，不能再次套用默认限速。
+TEST(AdaptiveResamplerTest, UsesSuppliedShortLegClockWhenAvailable) {
+    auto leg =
+        MakeStraightSegment(4.0, 4.0, 1, [](std::size_t) { return 10.0; });
+    for (auto& point : leg.states) {
+        point.setV(0.0);
+    }
+    const AdaptiveResampler resampler(MakeConfig());
+    const auto vehicle = MakeVehicleParams();
+    const auto untimed = resampler.resample({leg}, vehicle);
+    ASSERT_TRUE(untimed.success) << untimed.status_msg;
+    ASSERT_EQ(untimed.delta_t.size(), 3U);
+    EXPECT_NEAR(untimed.delta_t.front(), 2.0, 1e-12);
+    leg.times = {1.0, 13.0};
+    const auto timed = resampler.resample({leg}, vehicle);
+    ASSERT_TRUE(timed.success) << timed.status_msg;
+    ASSERT_EQ(timed.delta_t.size(), 3U);
+    EXPECT_NEAR(timed.delta_t[0], 3.0, 1e-12);
+    EXPECT_NEAR(timed.delta_t[1], 6.0, 1e-12);
+    EXPECT_NEAR(timed.delta_t[2], 3.0, 1e-12);
+}
 }  // namespace apa_post_processor

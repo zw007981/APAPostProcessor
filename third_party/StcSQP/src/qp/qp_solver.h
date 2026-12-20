@@ -23,7 +23,27 @@ enum class QPSolverStatus {
     // 不合法的输入
     INVALID_ARGUMENT = 4,
     // 未知错误
-    UNKNOWN_ERROR = 5
+    UNKNOWN_ERROR = 5,
+    // 内点步长已小于允许下限
+    MINIMUM_STEP = 6
+};
+
+// 后端一次实际求解的诊断。没有进入IPM时原码为-1。
+struct QPDiagnostics {
+    // 后端原始返回码。
+    int raw_status = -1;
+    // 包括失败轮次在内的实际内点迭代数。
+    int iterations = 0;
+    // 实际进入求解器的启动模式。
+    int warm_start = 0;
+    // 平稳性残差。
+    double stationarity = 0.0;
+    // 等式残差。
+    double equality = 0.0;
+    // 不等式残差。
+    double inequality = 0.0;
+    // 互补残差。
+    double complementarity = 0.0;
 };
 
 // QP求解器纯虚接口
@@ -32,6 +52,8 @@ public:
     virtual ~QPSolver() = default;
     // 求解QP问题，结果写入qp_sol
     virtual QPSolverStatus solve(const QPData& qp_data, QPSolution& qp_sol) = 0;
+    // 未提供后端信息时保留未执行标记。
+    virtual QPDiagnostics diagnostics() const { return {}; }
     // 设置求解精度
     virtual void setTolerance(double tol) = 0;
     // 设置热启动

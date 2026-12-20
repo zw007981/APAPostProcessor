@@ -91,11 +91,11 @@ Maneuver MakeCurvedManeuver() {
     return Maneuver(std::move(points), Direction::FORWARD);
 }
 
-// 构造一条倒退机动段：从 (5,0,PI) 回到 (0,0,PI)
+// 构造一条倒退机动段：车头朝向正x，沿原路倒回
 Maneuver MakeLongStraightBackwardManeuver() {
     std::vector<TrajectoryPoint> points;
     for (double x = 5.0; x >= -EPSILON; x -= 0.1) {
-        points.emplace_back(TrajectoryPoint{std::max(x, 0.0), 0.0, PI});
+        points.emplace_back(TrajectoryPoint{std::max(x, 0.0), 0.0, 0.0});
     }
     return Maneuver(std::move(points), Direction::BACKWARD);
 }
@@ -332,11 +332,8 @@ TEST(PreprocessingPipelineTest, PassesNonDefaultInitialSteerAngle) {
 
     ASSERT_TRUE(result.success) << result.status_msg;
     ASSERT_FALSE(result.z_ref.empty());
-    // 至少第一个补丁点或第一个打靶点的 delta 接近给定值。
-    // 容差来源：补丁段 delta_t_min=0.05s × max_steer_rate=0.4rad/s ≈ 0.02rad 为
-    // 最小可分辨转角变化，0.15rad 已留足裕度（约 7.5 个最小步的累积误差上限）。
-    const double first_delta = result.z_ref[0].getDelta();
-    EXPECT_LT(std::abs(first_delta - kInitialDelta), 0.15);
+    EXPECT_DOUBLE_EQ(result.z_ref.front().getDelta(), kInitialDelta);
+    EXPECT_DOUBLE_EQ(result.z_ref.front().getDeltaDot(), 0.0);
 }
 
 // 默认 initial_velocity=0.0 和 initial_steer_angle=0.0 的行为与显式传 0 一致
@@ -376,7 +373,7 @@ TEST(PreprocessingPipelineTest, RunsThreeManeuverEndToEnd) {
     auto m1 = MakeLongStraightManeuver();
     std::vector<TrajectoryPoint> pts2;
     for (double x = 5.0; x >= 2.0 - EPSILON; x -= 0.1) {
-        pts2.emplace_back(TrajectoryPoint{std::max(x, 2.0), 0.0, PI});
+        pts2.emplace_back(TrajectoryPoint{std::max(x, 2.0), 0.0, 0.0});
     }
     const auto m2 = Maneuver(std::move(pts2), Direction::BACKWARD);
     std::vector<TrajectoryPoint> pts3;
@@ -408,8 +405,10 @@ TEST(PreprocessingPipelineTest, RunsThreeManeuverEndToEnd) {
 // 测试：PIVOT 方向机动段
 // ============================================================
 
-// 验证含 PIVOT 段（原地转向）的路径不会导致管线崩溃，PIVOT 段被静默跳过。
-TEST(PreprocessingPipelineTest, SkipsPivotManeuverGracefully) {
+// 前进后原地改变车头航向。
+// 触发原因：跳过原地转向会让后续参考发生姿态跳变。
+// 预期行为：拒绝整条路径，报告PIVOT且无参考状态。
+TEST(PreprocessingPipelineTest, RejectsPivotWithoutChangingHeading) {
     const auto config = MakeConfig();
     const auto vehicle_params = MakeVehicleParams();
     const auto footprint = MakeFootprintModel();
@@ -430,9 +429,9 @@ TEST(PreprocessingPipelineTest, SkipsPivotManeuverGracefully) {
     pivot_path.finalize();
 
     const auto result = pipeline.run(pivot_path);
-    // PIVOT 段被跳过，管线应在剩余的 FORWARD/BACKWARD 段上正常运行
-    EXPECT_TRUE(result.success) << result.status_msg;
-    EXPECT_GT(result.final_dimension, 0);
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.status_msg.find("PIVOT"), std::string::npos);
+    EXPECT_TRUE(result.z_ref.empty());
 }
 
 // ============================================================
@@ -707,10 +706,10 @@ TEST(PreprocessingPipelineTest, DebugOutputPopulatedWhenEnabled) {
     }
 }
 
-// 多机动段场景下，debug_maneuver_outputs 的数量应等于非 PIVOT 段数量。
-// 触发原因：PIVOT 段在管线中被跳过，调试数据中不应为其分配空条目。
+// 多段路径开启调试输出。
+// 触发原因：换挡驻留由重采样插入，不应增加行驶段记录。
 // 预期行为：前进+倒退两段产生 2 个 PerManeuverOutput。
-TEST(PreprocessingPipelineTest, DebugOutputMatchesNonPivotManeuverCount) {
+TEST(PreprocessingPipelineTest, DebugOutputMatchesDrivingManeuverCount) {
     auto config = MakeConfig();
     config.enable_debug_output = true;
     const auto vehicle_params = MakeVehicleParams();
@@ -782,4 +781,70 @@ TEST(PreprocessingPipelineTest, ResultRecordsOriginalPathAndMarginParams) {
 }
 
 }  // namespace
+
+// 分别拟合短弧与航向不符的退化弦。
+// 触发原因：短段释放切向可能改写输入姿态。
+// 预期行为：保留短弧首末航向，拒绝姿态冲突的退化弦。
+TEST(PreprocessingPipelineTest,
+     AnchorsShortCurveAndRejectsDegenerateHeadingDrift) {
+    const auto footprint = MakeFootprintModel();
+    const auto map = MakeLargeEmptyEsdfMap();
+    const PreprocessingPipeline pipeline(MakeConfig(), MakeVehicleParams(),
+                                         footprint, map);
+    Path path;
+    path.addPoint({0.0, 0.0, 0.0});
+    path.addPoint({0.3, 0.0045, 0.03});
+    path.finalize();
+    const auto result = pipeline.run(path);
+    ASSERT_TRUE(result.success) << result.status_msg;
+    EXPECT_DOUBLE_EQ(result.z_ref.front().theta, 0.0);
+    EXPECT_DOUBLE_EQ(result.z_ref.back().theta, 0.03);
+    Path short_path;
+    short_path.getManeuvers().emplace_back(
+        std::vector<TrajectoryPoint>{{0.0, 0.0, 0.0}, {0.02, 0.0, 0.6}},
+        Direction::FORWARD);
+    EXPECT_FALSE(pipeline.run(short_path).success);
+}
+
+// 毫米级倒车段只有两个停车端点。
+// 触发原因：两端零速不能用于推断挡位。
+// 预期行为：保留三个倒车区间并拒绝正向初速。
+TEST(PreprocessingPipelineTest, ReverseShortLegPreservesMotionAndTiming) {
+    const auto footprint = MakeFootprintModel();
+    const auto map = MakeLargeEmptyEsdfMap();
+    const PreprocessingPipeline pipeline(MakeConfig(), MakeVehicleParams(),
+                                         footprint, map);
+    Path path;
+    path.getManeuvers().emplace_back(
+        std::vector<TrajectoryPoint>{{0.0, 0.0, 0.0}, {-0.005, 0.0, 0.0}},
+        Direction::BACKWARD);
+    const auto result = pipeline.run(path);
+    ASSERT_TRUE(result.success) << result.status_msg;
+    EXPECT_EQ(result.interval_directions, (std::vector<int>{-1, -1, -1}));
+    ASSERT_EQ(result.z_ref.size(), 4U);
+    EXPECT_LT(result.z_ref[1].getV(), 0.0);
+    EXPECT_DOUBLE_EQ(result.z_ref.back().x, -0.005);
+    EXPECT_FALSE(pipeline.run(path, 0.1).success);
+}
+
+// 已识别的行驶段后出现未知方向段。
+// 跳过未知段会丢失原始目标，默认前进则会猜错挡位。
+// 管线应拒绝整条参考，报告段号且不留下部分时间网格。
+TEST(PreprocessingPipelineTest, RejectsUnknownDirectionWithoutPartialGrid) {
+    const auto footprint = MakeFootprintModel();
+    const auto map = MakeLargeEmptyEsdfMap();
+    const PreprocessingPipeline pipeline(MakeConfig(), MakeVehicleParams(),
+                                         footprint, map);
+    auto path = MakePathFromManeuver(MakeLongStraightManeuver());
+    path.getManeuvers().emplace_back(
+        std::vector<TrajectoryPoint>{{5.0, 0.0, 0.0}, {5.1, 0.0, 0.0}},
+        Direction::UNKNOWN);
+    const auto result = pipeline.run(path);
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.status_msg.find("UNKNOWN at maneuver 1"),
+              std::string::npos);
+    EXPECT_TRUE(result.z_ref.empty());
+    EXPECT_TRUE(result.delta_t.empty());
+    EXPECT_TRUE(result.interval_directions.empty());
+}
 }  // namespace apa_post_processor

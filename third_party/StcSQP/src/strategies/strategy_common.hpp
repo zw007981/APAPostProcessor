@@ -67,6 +67,13 @@ inline int computeOcpNgMax(const MultiStageOCP& ocp)
         }
         ng_max = std::max(ng_max, ng_seg);
     }
+    if (ocp.terminal) {
+        int rows = 0;
+        for (const auto& constraint : ocp.terminal->constraints) {
+            rows += constraint ? constraint->ng() : 0;
+        }
+        ng_max = std::max(ng_max, rows);
+    }
     return ng_max;
 }
 

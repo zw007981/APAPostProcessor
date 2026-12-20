@@ -35,8 +35,10 @@ protected:
         int nu = 0;
         // 普通约束维度
         int ng = 0;
-        // 每步软约束维度
-        int ns = 0;
+        // 节点松弛变量的累计偏移，含末点后的哨兵。
+        std::vector<int> offsets;
+        // 第k个节点实际松弛数。
+        int slackCount(int k) const { return offsets[k+1] - offsets[k]; }
         // 稠密变量总维度
         int n_var = 0;
         // 是否启用软约束
@@ -46,7 +48,7 @@ protected:
         // u_k 在稠密变量中的起始偏移
         int uOffset(int k) const { return (N + 1) * nx + k * nu; }
         // s_k 在稠密变量中的起始偏移
-        int sOffset(int k) const { return (N + 1) * nx + N * nu + k * ns; }
+        int sOffset(int k) const { return (N + 1) * nx + N * nu + offsets[k]; }
     };
 
     // 稠密 QP 装配结果，用于将代价、等式、不等式约束打包传入 active-set 求解器
@@ -84,7 +86,6 @@ protected:
         Matrix& A_ineq, Vector& b_ineq, int row) const;
     // 向不等式约束追加普通约束与软约束替换；返回新的行号
     int appendGeneralConstraints(const QPData& qp_data, const Layout& layout,
-        const std::vector<int>& soft_local,
         Matrix& A_ineq, Vector& b_ineq, int row) const;
     // 向不等式约束追加 slack 非负约束；返回新的行号
     int appendSlackNonNegativity(const Layout& layout,

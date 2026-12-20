@@ -24,10 +24,10 @@ void ThetaTrustRegionConstraint::evaluate(const stc_SQP::Vector& x,
     // p(1) = theta_ref
     const double theta_ref = p(1);
     g.resize(2);
-    // theta - (theta_ref + delta_theta_max) <= 0
-    g(0) = x(2) - theta_ref - delta_theta_max_;
-    // (theta_ref - delta_theta_max) - theta <= 0
-    g(1) = theta_ref - delta_theta_max_ - x(2);
+    // 跟踪约束与动力学缺陷使用同一局部角差。
+    const double error = std::remainder(x(2) - theta_ref, 2.0 * M_PI);
+    g(0) = error - delta_theta_max_;
+    g(1) = -error - delta_theta_max_;
 }
 
 void ThetaTrustRegionConstraint::jacobian(const stc_SQP::Vector& x,

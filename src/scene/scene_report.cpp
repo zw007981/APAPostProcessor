@@ -131,6 +131,16 @@ void WriteSceneReport(const std::string& file, const PlanningScene& scene,
             {"accel", car.max_accel},
             {"decel", car.max_decel}};
     }
+    if (result.nmpc_report.is_object()) {
+        output["nmpc_report"] = result.nmpc_report;
+        const auto& evidence = result.nmpc_report;
+        output["stage"] = evidence.value("source", "none");
+        output["gate"] = evidence.value("reason", result.success ? "verified" : "rejected");
+        output["solver"] = evidence.contains("sqp") ?
+            evidence.at("sqp").value("solver_stop", "unknown") : "not_started";
+        output["output"] = Directions(result.optimized_path);
+        output["initial_length"] = scene.initPath().length();
+    }
     if (result.theta_report.is_object()) {
         output["theta_report"] = result.theta_report;
         output["stage"] = result.theta_report.at("stage");

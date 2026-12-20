@@ -43,7 +43,6 @@ struct FullBenchmarkContext {
     // Stage 1 输入：机动段列表（即 maneuvers 本身，无需额外存储）
 
     // Stage 2 输入：由 BSplineSmoother 结果构建的速度规划输入
-    std::vector<BSplineSmoother::Result> smooth_results;
     std::vector<SpeedProfileInput> speed_inputs;
     std::vector<std::vector<int>> direction_signs_vec;
 
@@ -58,7 +57,6 @@ struct FullBenchmarkContext {
 
     // ── 统计信息（由首次初始化记录，用于 report counters）──
     int total_maneuvers = 0;
-    int successful_maneuvers = 0;
     double total_path_length_m = 0.0;
 };
 
@@ -107,86 +105,36 @@ const FullBenchmarkContext& GetFullContext() {
 
         c.total_maneuvers = static_cast<int>(maneuvers.size());
 
-        // ── 预计算：逐机动段跑通 005→006→007 三个阶段 ──
-        BSplineSmootherBenchmarkAccessor smoother(
-            BSplineSmootherConfig{}, c.vehicle_params, *c.footprint_model,
-            *c.esdf_map);
-        SpeedProfilePlanner speed_planner(SpeedProfilePlannerConfig{});
-        DifferentialFlatnessSolver diff_solver(
-            DifferentialFlatnessSolverConfig{});
-
-        c.smooth_results.reserve(maneuvers.size());
+        // 从正式管线取同一份方向、短段切向和时间轴，避免分阶段
+        // 预计算拼接出生产路径会拒绝的参考。
+        PreprocessingPipelineConfig config;
+        config.enable_debug_output = true;
+        const PreprocessingPipeline pipeline(config, c.vehicle_params,
+                                             *c.footprint_model, *c.esdf_map);
+        auto result = pipeline.run(c.path);
+        if (!result.success) {
+            throw std::runtime_error("Preprocessing: " + result.status_msg);
+        }
+        c.z_ref = std::move(result.z_ref);
+        c.total_path_length_m = c.path.length();
         c.speed_inputs.reserve(maneuvers.size());
         c.direction_signs_vec.reserve(maneuvers.size());
         c.diff_inputs.reserve(maneuvers.size());
         c.resampler_segments.reserve(maneuvers.size());
-
-        for (const auto& maneuver : maneuvers) {
-            // Stage 1: B 样条平滑
-            auto smooth_result = smoother.smooth(maneuver);
-            if (!smooth_result.success || smooth_result.dense_points.empty()) {
-                continue;
-            }
-
-            // 构建 Stage 2 输入：速度规划
-            auto speed_input =
-                BuildSpeedProfileInput(smooth_result, smoother, *c.esdf_map);
-            std::vector<int> signs(smooth_result.dense_points.size(),
-                                   BenchDirectionToSign(maneuver.direction));
-
-            // Stage 2: 速度规划
-            auto speed_result =
-                speed_planner.plan(speed_input, c.vehicle_params, signs);
-            if (!speed_result.success) {
-                c.smooth_results.push_back(std::move(smooth_result));
-                continue;
-            }
-
-            // 构建 Stage 3 输入：微分平坦
-            auto diff_input = BuildDifferentialFlatnessInput(
-                smooth_result, smoother, speed_result);
-
-            // Stage 3: 微分平坦补全
-            auto diff_result = diff_solver.solve(diff_input, c.vehicle_params);
-            if (!diff_result.success) {
-                c.smooth_results.push_back(std::move(smooth_result));
-                c.speed_inputs.push_back(std::move(speed_input));
-                c.direction_signs_vec.push_back(std::move(signs));
-                continue;
-            }
-
-            // 构建 Stage 4 输入：重采样段
-            auto segment = BuildAdaptiveResamplerSegmentInput(
-                smooth_result, diff_result, maneuver.direction);
-
-            // 累计路径长度
-            c.total_path_length_m += maneuver.length();
-
-            // 保存所有中间结果
-            c.smooth_results.push_back(std::move(smooth_result));
-            c.speed_inputs.push_back(std::move(speed_input));
-            c.direction_signs_vec.push_back(std::move(signs));
-            c.diff_inputs.push_back(std::move(diff_input));
-            c.resampler_segments.push_back(std::move(segment));
-            c.successful_maneuvers++;
+        for (const auto& leg : result.debug_maneuver_outputs) {
+            const auto& smooth = leg.smooth_result;
+            const int sign = BenchDirectionToSign(leg.direction);
+            c.speed_inputs.push_back(pipeline.buildSpeedProfileInput(smooth));
+            c.direction_signs_vec.emplace_back(smooth.dense_points.size(),
+                                               sign);
+            c.diff_inputs.push_back(pipeline.buildDifferentialFlatnessInput(
+                smooth, leg.speed_result));
+            c.diff_inputs.back().direction_sign = sign;
+            c.resampler_segments.push_back(
+                pipeline.buildAdaptiveResamplerSegmentInput(
+                    smooth, leg.diff_flat_result, leg.direction));
+            c.resampler_segments.back().times = leg.speed_result.t;
         }
-
-        // ── Stage 4: 自适应重采样（所有机动段一起）──
-        if (!c.resampler_segments.empty()) {
-            AdaptiveResampler resampler(AdaptiveResamplerConfig{});
-            auto resample_result =
-                resampler.resample(c.resampler_segments, c.vehicle_params);
-            if (resample_result.success && !resample_result.points.empty()) {
-                c.z_ref = std::move(resample_result.points);
-            }
-        }
-
-        if (c.successful_maneuvers == 0) {
-            throw std::runtime_error(
-                "bench_preprocessing_full: all maneuvers failed in "
-                "pre-computation");
-        }
-
         return c;
     }();
     return ctx;
@@ -207,9 +155,10 @@ void ApplyStandardArgs(benchmark::internal::Benchmark* b) {
 // ============================================================
 static void BM_Stage1_BSplineSmoother(benchmark::State& state) {
     const auto& ctx = GetFullContext();
+    BSplineSmootherConfig config;
+    config.fix_short_tangents = true;
     BSplineSmootherBenchmarkAccessor smoother(
-        BSplineSmootherConfig{}, ctx.vehicle_params, *ctx.footprint_model,
-        *ctx.esdf_map);
+        config, ctx.vehicle_params, *ctx.footprint_model, *ctx.esdf_map);
 
     // 跨所有 repetition 累计质量遥测指标，最终取平均或最大值。
     int non_converged_sum = 0;
@@ -341,6 +290,10 @@ static void BM_Stage4_AdaptiveResampler(benchmark::State& state) {
     for (auto _ : state) {
         auto result =
             resampler.resample(ctx.resampler_segments, ctx.vehicle_params);
+        if (!result.success || result.points.size() != ctx.z_ref.size()) {
+            state.SkipWithError("Resampling differs from preprocessing");
+            return;
+        }
         benchmark::DoNotOptimize(result.final_dimension);
     }
 
@@ -408,6 +361,10 @@ static void BM_FullPipeline(benchmark::State& state) {
             sum_resample += result.time_resample_ms;
             sum_corridor += result.time_corridor_ms;
             iter_count++;
+        }
+        if (!result.success || result.z_ref.size() != ctx.z_ref.size()) {
+            state.SkipWithError("Resampling differs from preprocessing");
+            return;
         }
         benchmark::DoNotOptimize(result.final_dimension);
     }

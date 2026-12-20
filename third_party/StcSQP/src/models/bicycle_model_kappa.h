@@ -44,6 +44,13 @@ public:
     // 仅用于兼容 DynamicalSystem 接口并供上层 OCP 进行换挡检测。
     void discretizeAndLinearize(const Vector& x, const Vector& u, double dt,
         double v_sign, Vector& x_next, Matrix& A, Matrix& B) const override;
+    // 航向差使用与回缩配对的局部坐标，其他分量沿用欧氏差。
+    Vector difference(const Vector& target,
+                      const Vector& base) const override {
+        Vector delta = target - base;
+        delta(IDX_THETA) = math_util::NormalizeAngle(delta(IDX_THETA));
+        return delta;
+    }
     // 流形更新：x_new = x ⊕ (alpha * delta)
     void retract(const Vector& x, double alpha, const Vector& delta,
         Vector& x_new) const override;

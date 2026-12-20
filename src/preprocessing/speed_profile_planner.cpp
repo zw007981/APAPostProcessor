@@ -9,7 +9,7 @@
 
 #include "../core/osqp_solver.h"
 #include "../util/constants.h"
-#include "../util/logger.h"
+#include "rest_motion.h"
 
 namespace apa_post_processor {
 namespace {
@@ -24,9 +24,18 @@ void appendCscEntry(std::vector<double>& values, std::vector<int>& row_indices,
 SpeedProfilePlanner::SpeedProfilePlanner(
     const SpeedProfilePlannerConfig& config)
     : config_(config) {
-    if (config_.max_v_forward <= 0.0 || config_.max_v_reverse <= 0.0 ||
-        config_.weight_v_ref < 0.0 || config_.weight_a_sq < 0.0 ||
-        config_.weight_jerk_sq < 0.0 ||
+    for (double value :
+         {config_.max_v_forward, config_.max_v_reverse, config_.weight_v_ref,
+          config_.weight_a_sq, config_.weight_jerk_sq, config_.max_jerk_proxy,
+          config_.time_reintegration_epsilon, config_.max_jerk,
+          config_.max_lateral_accel, config_.esdf_danger_margin}) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("Non-finite speed configuration");
+        }
+    }
+    if (config_.max_jerk <= 0.0 || config_.max_v_forward <= 0.0 ||
+        config_.max_v_reverse <= 0.0 || config_.weight_v_ref < 0.0 ||
+        config_.weight_a_sq < 0.0 || config_.weight_jerk_sq < 0.0 ||
         config_.time_reintegration_epsilon <= 0.0 ||
         config_.max_lateral_accel <= 0.0 || config_.esdf_danger_margin < 0.0) {
         throw std::invalid_argument(
@@ -50,29 +59,44 @@ void SpeedProfilePlanner::validateInputs(
             "SpeedProfilePlanner input vectors must have the same size");
     }
     for (std::size_t i = 0; i < n_points; ++i) {
+        if (!std::isfinite(input.s[i]) || !std::isfinite(input.kappa[i]) ||
+            !std::isfinite(input.min_esdf_dist[i])) {
+            throw std::invalid_argument("Non-finite speed input");
+        }
         if (direction_signs[i] != 1 && direction_signs[i] != -1) {
             throw std::invalid_argument(
                 "SpeedProfilePlanner direction signs must be +1 or -1");
         }
     }
-    if (vehicle_params.max_accel <= 0.0 || vehicle_params.max_decel >= 0.0) {
+    if (!std::isfinite(vehicle_params.max_accel) ||
+        !std::isfinite(vehicle_params.max_decel) ||
+        vehicle_params.max_accel <= 0.0 || vehicle_params.max_decel >= 0.0) {
         throw std::invalid_argument(
             "VehicleParams max_accel must be positive and max_decel must be "
             "negative for SpeedProfilePlanner");
     }
     for (std::size_t i = 1; i < n_points; ++i) {
-        if (input.s[i] < input.s[i - 1] - EPSILON) {
+        if (input.s[i] <= input.s[i - 1] ||
+            !std::isfinite(input.s[i] - input.s[i - 1])) {
             throw std::invalid_argument(
                 "SpeedProfilePlanner input arc length s must be "
-                "non-decreasing");
+                "strictly increasing");
         }
     }
-    // 尖点必须严格在内部
+    // 方向变化只能发生在显式声明的停车点两侧。
+    std::vector<bool> cusp(n_points, false);
     for (const auto idx : cusp_indices) {
         if (idx == 0 || idx >= n_points - 1) {
             throw std::invalid_argument(
                 "SpeedProfilePlanner cusp index must be strictly interior "
                 "(0 < idx < n_points - 1)");
+        }
+        cusp[idx] = true;
+    }
+    for (std::size_t i = 1; i < n_points; ++i) {
+        if (direction_signs[i] != direction_signs[i - 1] && !cusp[i] &&
+            !cusp[i - 1]) {
+            throw std::invalid_argument("Direction change without cusp");
         }
     }
 }
@@ -123,7 +147,7 @@ SpeedProfileResult SpeedProfilePlanner::solveQp(
     const int n_intervals = n_points - 1;
 
     // 变量索引辅助函数
-    const auto b_index = [n_points](int i) { return i; };
+    const auto b_index = [](int i) { return i; };
     const auto a_index = [n_points](int i) { return n_points + i; };
 
     // 目标函数 P (CSC 上三角) 与线性项 q：两遍法保证 CSC 列指针正确
@@ -217,7 +241,14 @@ SpeedProfileResult SpeedProfilePlanner::solveQp(
     u[row_aN] = 0.0;
 
     // b 上下界
-    const auto v_limit_sq = computeSpeedLimitSquared(input, direction_signs);
+    const auto v_limit_sq =
+        this->computeSpeedLimitSquared(input, direction_signs);
+    std::vector<bool> stop(n_points, false);
+    stop.front() = initial_velocity == 0.0;
+    stop.back() = true;
+    for (auto index : cusp_indices) {
+        stop[index] = true;
+    }
     for (int i = 0; i < n_points; ++i) {
         const int r = row_b_bounds_start + i;
         l[r] = 0.0;
@@ -227,8 +258,8 @@ SpeedProfileResult SpeedProfilePlanner::solveQp(
     // a 上下界
     for (int i = 0; i < n_points; ++i) {
         const int r = row_a_bounds_start + i;
-        l[r] = vehicle_params.max_decel;
-        u[r] = vehicle_params.max_accel;
+        l[r] = stop[i] ? 0.0 : vehicle_params.max_decel;
+        u[r] = stop[i] ? 0.0 : vehicle_params.max_accel;
     }
 
     // jerk 代理上下界
@@ -259,13 +290,16 @@ SpeedProfileResult SpeedProfilePlanner::solveQp(
     // aN
     a_entries[a_index(n_points - 1)].push_back({row_aN, 1.0});
 
-    // dynamics: b_{i+1} - b_i - 2*ds_i*a_i = 0
+    // 段内按弧长梯形积分。停车相邻步用时间常跃度，
+    // 由q=Jt²/2、s=Jt³/6得到q²=1.5s|α|。
     for (int i = 0; i < n_intervals; ++i) {
         const double ds = input.s[i + 1] - input.s[i];
         const int r = row_dynamics_start + i;
-        a_entries[b_index(i)].push_back({r, -1.0});       // b_i
-        a_entries[b_index(i + 1)].push_back({r, 1.0});    // b_{i+1}
-        a_entries[a_index(i)].push_back({r, -2.0 * ds});  // a_i
+        a_entries[b_index(i)].emplace_back(r, -1.0);
+        a_entries[b_index(i + 1)].emplace_back(r, 1.0);
+        const double weight = (stop[i] || stop[i + 1]) ? 1.5 : 1.0;
+        a_entries[a_index(i)].emplace_back(r, -weight * ds);
+        a_entries[a_index(i + 1)].emplace_back(r, -weight * ds);
     }
 
     // cusp: b_k = 0
@@ -343,19 +377,30 @@ SpeedProfileResult SpeedProfilePlanner::solveQp(
     result.success = true;
     result.b.assign(osqp_result.x.begin(), osqp_result.x.begin() + n_points);
     result.a.assign(osqp_result.x.begin() + n_points, osqp_result.x.end());
-
+    // 精确投影停车等式，避免将QP容差开方后当作起步速度。
+    result.b.front() = b0_init;
+    result.a.front() = 0.0;
+    for (int i = 0; i < n_points; ++i) {
+        if (stop[i]) {
+            result.b[i] = 0.0;
+            result.a[i] = 0.0;
+        } else if (i > 0) {
+            result.b[i] = std::clamp(result.b[i], 0.0, v_limit_sq[i]);
+        }
+    }
+    this->recoverVelocityAndTime(stop, direction_signs, input.s, result);
     return result;
 }
 
 void SpeedProfilePlanner::recoverVelocityAndTime(
-    const std::vector<double>& b, const std::vector<int>& direction_signs,
+    const std::vector<bool>& stop, const std::vector<int>& direction_signs,
     const std::vector<double>& s, SpeedProfileResult& result) const {
-    const auto n_points = b.size();
+    const auto n_points = result.b.size();
     result.v.resize(n_points);
     result.t.resize(n_points);
 
     for (std::size_t i = 0; i < n_points; ++i) {
-        const double speed = std::sqrt(std::max(b[i], 0.0));
+        const double speed = std::sqrt(std::max(result.b[i], 0.0));
         result.v[i] = static_cast<double>(direction_signs[i]) * speed;
         // 加速度的符号与运动方向一致
         result.a[i] *= static_cast<double>(direction_signs[i]);
@@ -364,10 +409,28 @@ void SpeedProfilePlanner::recoverVelocityAndTime(
     result.t[0] = 0.0;
     for (std::size_t i = 0; i + 1 < n_points; ++i) {
         const double ds = s[i + 1] - s[i];
-        const double denom =
-            std::max(std::abs(result.v[i]) + std::abs(result.v[i + 1]),
-                     config_.time_reintegration_epsilon);
-        result.t[i + 1] = result.t[i] + 2.0 * ds / denom;
+        const double left = std::abs(result.v[i]);
+        const double right = std::abs(result.v[i + 1]);
+        // 限速也可能令内点速度归零，只有QP声明的停车步使用常跃度。
+        const bool boundary = stop[i] || stop[i + 1];
+        if (left + right == 0.0) {
+            result.success = false;
+            result.status_msg =
+                "No speed over positive distance at " + std::to_string(i);
+            return;
+        }
+        const double dt = (boundary ? 3.0 : 2.0) * ds / (left + right);
+        result.t[i + 1] = result.t[i] + dt;
+        if (!std::isfinite(result.t[i + 1]) || result.t[i + 1] <= result.t[i]) {
+            result.success = false;
+            result.status_msg = "Invalid motion time at " + std::to_string(i);
+            return;
+        }
+        // 停车步的非零端加速度按同一时间律恢复。
+        if (boundary) {
+            const auto moving = stop[i] ? i + 1 : i;
+            result.a[moving] = 2.0 * (result.v[i + 1] - result.v[i]) / dt;
+        }
     }
 }
 
@@ -376,15 +439,46 @@ SpeedProfileResult SpeedProfilePlanner::plan(
     const std::vector<int>& direction_signs,
     const std::vector<std::size_t>& cusp_indices,
     double initial_velocity) const {
-    validateInputs(input, vehicle_params, direction_signs, cusp_indices);
-
-    auto result = solveQp(input, vehicle_params, direction_signs, cusp_indices,
-                          initial_velocity);
-    if (!result.success) {
-        return result;
+    this->validateInputs(input, vehicle_params, direction_signs, cusp_indices);
+    if (!std::isfinite(initial_velocity) ||
+        initial_velocity * direction_signs.front() < 0) {
+        throw std::invalid_argument("Invalid signed initial velocity");
     }
-
-    recoverVelocityAndTime(result.b, direction_signs, input.s, result);
-    return result;
+    // 少于四个节点时首末常跃度段缺乏独立自由度。
+    if (input.s.size() < 4 && initial_velocity == 0.0 && cusp_indices.empty()) {
+        SpeedProfileResult short_leg;
+        const auto limits =
+            this->computeSpeedLimitSquared(input, direction_signs);
+        const double limit =
+            std::sqrt(*std::min_element(limits.begin(), limits.end()));
+        if (limit <= 0.0) {
+            short_leg.status_msg = "Short segment has no positive speed";
+            return short_leg;
+        }
+        const auto motion =
+            RestMotion::Build(input.s.back() - input.s.front(), limit,
+                              vehicle_params, config_.max_jerk);
+        if (!std::isfinite(4.0 * motion.h) || motion.h <= 0.0) {
+            short_leg.status_msg = "Short segment has invalid duration";
+            return short_leg;
+        }
+        const auto count = input.s.size();
+        short_leg.t.resize(count);
+        short_leg.v.resize(count);
+        short_leg.a.resize(count);
+        short_leg.b.resize(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            motion.evaluate(input.s[i] - input.s.front(), short_leg.t[i],
+                            short_leg.v[i], short_leg.a[i]);
+            short_leg.b[i] = short_leg.v[i] * short_leg.v[i];
+            short_leg.v[i] *= direction_signs[i];
+            short_leg.a[i] *= direction_signs[i];
+        }
+        short_leg.success = true;
+        short_leg.status_msg = "Short rest motion";
+        return short_leg;
+    }
+    return this->solveQp(input, vehicle_params, direction_signs, cusp_indices,
+                         initial_velocity);
 }
 }  // namespace apa_post_processor

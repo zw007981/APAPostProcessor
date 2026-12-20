@@ -1,5 +1,8 @@
 #include "nmpc_config.h"
 
+#include <cmath>
+#include <stdexcept>
+
 #include "../../util/data_loader.hpp"
 #include "../../util/logger.h"
 
@@ -14,6 +17,23 @@ namespace apa_post_processor {
     if ((proto).has_##proto_field()) {        \
         member = (proto).proto_field();       \
     }
+
+void PhaseConfig::validate() const {
+    if (iterations < 1 || iterations > 100 || rounds < 1 || rounds > 6 ||
+        !(spacing >= 0.1 && spacing <= 2.0) ||
+        !(time_scale >= 0.5 && time_scale <= 3.0) ||
+        !(scale >= 0.001 && scale <= 10.0) ||
+        !(activation >= 0 && activation <= 0.001)) {
+        throw std::invalid_argument("Invalid NMPC phase budget or scale");
+    }
+    for (const double value :
+         {length_weight, sparsity_weight, tracking, regularization,
+          margin_floor, jerk_weight_floor, deadband_cap, recovery_weight}) {
+        if (!std::isfinite(value) || value < 0.0) {
+            throw std::invalid_argument("Invalid NMPC phase penalty");
+        }
+    }
+}
 
 void NMPCConfig::loadFromProto(
     const ::apa::post_processor::NMPCConfigProto& proto) {
@@ -57,6 +77,26 @@ void NMPCConfig::loadFromProto(
     LOAD_(proto, sqp_constr_viol_tol);
     LOAD_(proto, use_static_corridor);
     LOAD_(proto, collision_safety_margin);
+    if (proto.has_phases()) {
+        const auto& settings = proto.phases();
+        LOAD_SUB_(settings, enabled, phases.enabled);
+        LOAD_SUB_(settings, short_angle_seed, phases.short_angle_seed);
+        LOAD_SUB_(settings, margin_floor, phases.margin_floor);
+        LOAD_SUB_(settings, jerk_weight_floor, phases.jerk_weight_floor);
+        LOAD_SUB_(settings, deadband_cap, phases.deadband_cap);
+        LOAD_SUB_(settings, length_weight, phases.length_weight);
+        LOAD_SUB_(settings, sparsity_weight, phases.sparsity_weight);
+        LOAD_SUB_(settings, recovery_weight, phases.recovery_weight);
+        LOAD_SUB_(settings, scale, phases.scale);
+        LOAD_SUB_(settings, tracking, phases.tracking);
+        LOAD_SUB_(settings, spacing, phases.spacing);
+        LOAD_SUB_(settings, time_scale, phases.time_scale);
+        LOAD_SUB_(settings, iterations, phases.iterations);
+        LOAD_SUB_(settings, rounds, phases.rounds);
+        LOAD_SUB_(settings, activation, phases.activation);
+        LOAD_SUB_(settings, regularization, phases.regularization);
+        phases.validate();
+    }
     // 子配置
     if (proto.has_bspline()) {
         const auto& b = proto.bspline();
@@ -106,6 +146,11 @@ void NMPCConfig::loadFromProto(
     }
     if (proto.has_resampler()) {
         const auto& r = proto.resampler();
+        LOAD_SUB_(r, allow_stationary_steering,
+                  resampler.allow_stationary_steering);
+        LOAD_SUB_(r, shift_duration, resampler.shift_duration);
+        LOAD_SUB_(r, parallel_shift, resampler.parallel_shift);
+        LOAD_SUB_(r, n_max_pool, resampler.n_max_pool);
         LOAD_SUB_(r, n_min_active_per_segment,
                   resampler.n_min_active_per_segment);
         LOAD_SUB_(r, nominal_step_s, resampler.nominal_step_s);

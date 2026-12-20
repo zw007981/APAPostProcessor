@@ -81,6 +81,8 @@ struct PreprocessingPipelineResult {
     double time_total_ms = 0.0;
     // 调试输出：各机动段中间产物
     std::vector<PipelineDebugManeuverOutput> debug_maneuver_outputs;
+    // 与步长一一对应，行驶取±1，停车取0
+    std::vector<int> interval_directions;
 };
 
 // 预处理管线组装器：按 Maneuver 顺序依次调用各阶段类，输出 NMPC 可摄入的

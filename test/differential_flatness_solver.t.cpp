@@ -241,61 +241,25 @@ TEST(DifferentialFlatnessSolverTest, ProducesZeroSteeringForStraightLine) {
     }
 }
 
-// 极低速/接近零速场景：参数速度模长极小，验证死区保护生效。
-// 触发原因：泊车起步/刹停处 x'、y' 可能同时接近 0，原始公式分母会除零。
-// 预期行为：输出有限值（不会 NaN/Inf），delta 由分子决定或趋近于 0。
-TEST(DifferentialFlatnessSolverTest, HandlesNearZeroSpeedWithoutNaN) {
-    const auto vehicle_params = MakeVehicleParams();
-    const auto config = MakeConfig();
-    DifferentialFlatnessSolver solver(config);
-
-    constexpr std::size_t kNumPoints = 11;
-
+// 车辆停车时样条切向也接近零。
+// 触发原因：钳位分母会掩盖切向退化。
+// 预期行为：拒绝反演，清空已生成的部分状态。
+TEST(DifferentialFlatnessSolverTest, RejectsSingularTangent) {
     DifferentialFlatnessInput input;
-    input.x.reserve(kNumPoints);
-    input.y.reserve(kNumPoints);
-    input.theta.reserve(kNumPoints);
-    input.x_d1.reserve(kNumPoints);
-    input.x_d2.reserve(kNumPoints);
-    input.x_d3.reserve(kNumPoints);
-    input.y_d1.reserve(kNumPoints);
-    input.y_d2.reserve(kNumPoints);
-    input.y_d3.reserve(kNumPoints);
-    input.v.reserve(kNumPoints);
-    input.a.reserve(kNumPoints);
-    input.t.reserve(kNumPoints);
-
-    for (std::size_t i = 0; i < kNumPoints; ++i) {
-        const double scale = std::pow(10.0, -static_cast<double>(i));
-        input.x.push_back(0.0);
-        input.y.push_back(0.0);
-        input.theta.push_back(0.0);
-        input.x_d1.push_back(scale);
-        input.y_d1.push_back(0.0);
-        input.x_d2.push_back(0.0);
-        input.y_d2.push_back(scale);
-        input.x_d3.push_back(0.0);
-        input.y_d3.push_back(0.0);
-        input.v.push_back(scale);
-        input.a.push_back(0.0);
-        input.t.push_back(static_cast<double>(i) * 0.01);
-    }
-
-    const auto result = solver.solve(input, vehicle_params);
-
-    EXPECT_TRUE(result.success);
-    ASSERT_EQ(result.points.size(), kNumPoints);
-    for (const auto& point : result.points) {
-        EXPECT_TRUE(IsFinite(point.getDelta()))
-            << "delta is not finite: " << point.getDelta();
-        EXPECT_TRUE(IsFinite(point.getDeltaDot()))
-            << "delta_dot is not finite: " << point.getDeltaDot();
-    }
+    input.x = input.y = input.theta = input.a = input.y_d1 = input.x_d2 =
+        input.y_d2 = input.x_d3 = input.y_d3 = {0.0, 0.0};
+    input.x_d1 = {1.0, 1e-10};
+    input.v = {0.5, 0.0};
+    input.t = {0.0, 1.0};
+    const auto result =
+        DifferentialFlatnessSolver({}).solve(input, MakeVehicleParams());
+    EXPECT_FALSE(result.success);
+    EXPECT_TRUE(result.points.empty());
 }
 
-// 方向符号传递：倒车时 v 为负，delta_dot 符号应随 v 反向。
-// 触发原因：验证 delta_dot 公式中 v 的符号被正确传递。
-// 预期行为：前进与倒车同一点的 delta 相同，delta_dot 符号相反。
+// 同一抛物线沿同一方向前进或倒车。
+// 触发原因：旧断言要求两挡转角相同，代回横摆方程后符号相反。
+// 预期行为：倒车时转角和转速都反号。
 TEST(DifferentialFlatnessSolverTest, PreservesReverseVelocitySign) {
     const auto vehicle_params = MakeVehicleParams();
     const auto config = MakeConfig();
@@ -324,7 +288,8 @@ TEST(DifferentialFlatnessSolverTest, PreservesReverseVelocitySign) {
                 static_cast<double>(i) / static_cast<double>(kNumPoints - 1);
             input.x.push_back(u);
             input.y.push_back(u * u);
-            input.theta.push_back(std::atan2(2.0 * u, 1.0));
+            input.theta.push_back(std::atan2(2.0 * u, 1.0) +
+                                  (v_sign < 0 ? PI : 0.0));
             input.x_d1.push_back(1.0);
             input.y_d1.push_back(2.0 * u);
             input.x_d2.push_back(0.0);
@@ -346,7 +311,7 @@ TEST(DifferentialFlatnessSolverTest, PreservesReverseVelocitySign) {
 
     for (std::size_t i = 0; i < kNumPoints; ++i) {
         EXPECT_NEAR(forward_result.points[i].getDelta(),
-                    reverse_result.points[i].getDelta(), 1e-12);
+                    -reverse_result.points[i].getDelta(), 1e-12);
         EXPECT_NEAR(forward_result.points[i].getDeltaDot(),
                     -reverse_result.points[i].getDeltaDot(), 1e-12);
     }
@@ -517,4 +482,88 @@ TEST(DifferentialFlatnessSolverTest, ReportsStatusMessageOnSuccess) {
               std::string::npos);
 }
 
+// 半径10m左弯上前进、同向倒车或沿原路退回。
+// 触发原因：挡位与遍历方向分别影响转角和横摆速率。
+// 预期行为：同向横摆同号，原路退回转角同号，停车保留单侧角。
+TEST(DifferentialFlatnessSolverTest, CircularYawIncludingStoppedEndpoints) {
+    const VehicleParams car(5.0, 1.9, 3.0, 0.47728);
+    for (int mode : {1, -1, -2}) {
+        const double tangent = mode == -2 ? -1.0 : 1.0;
+        const double sign = mode > 0 ? 1.0 : -1.0;
+        DifferentialFlatnessInput input;
+        input.x = input.y = input.x_d2 = input.y_d1 = input.y_d3 =
+            input.a = {0.0, 0.0, 0.0};
+        input.x_d1.assign(3, tangent);
+        input.y_d2.assign(3, 0.1);
+        input.x_d3.assign(3, -0.01 * tangent);
+        input.theta.assign(3, sign * tangent < 0.0 ? PI : 0.0);
+        input.v = {0.0, sign * 0.5, 0.0};
+        input.t = {0.0, 1.0, 2.0};
+        const auto output = DifferentialFlatnessSolver({}).solve(input, car);
+        ASSERT_TRUE(output.success);
+        for (const auto& point : output.points) {
+            EXPECT_NEAR(point.getDelta(), tangent * sign * std::atan(0.3),
+                        1e-12);
+            EXPECT_NEAR(point.getDeltaDot(), 0.0, 1e-12);
+            EXPECT_NEAR(point.getV() * std::tan(point.getDelta()) / 3.0,
+                        tangent * std::abs(point.getV()) / 10.0, 1e-12);
+        }
+    }
+}
+
+// 两个采样时刻都停车，显式指定倒挡。
+// 触发原因：仅凭速度无法恢复方向。
+// 预期行为：用倒挡反演转角，拒绝与挡位冲突的正速度。
+TEST(DifferentialFlatnessSolverTest, UsesExplicitDirectionAtZeroSpeed) {
+    DifferentialFlatnessInput input;
+    input.direction_sign = -1;
+    input.x = input.y = input.v = input.a = input.x_d2 = input.x_d3 =
+        input.y_d1 = input.y_d3 = {0.0, 0.0};
+    input.x_d1 = {0.01, 0.01};
+    input.y_d2 = {1e-5, 1e-5};
+    input.theta = {PI, PI};
+    input.t = {0.0, 1.0};
+    const auto output =
+        DifferentialFlatnessSolver({}).solve(input, MakeVehicleParams());
+    ASSERT_TRUE(output.success);
+    EXPECT_NEAR(output.points.front().getDelta(), -std::atan(0.27), 1e-12);
+    input.v.back() = 0.1;
+    EXPECT_THROW(
+        DifferentialFlatnessSolver({}).solve(input, MakeVehicleParams()),
+        std::invalid_argument);
+}
+
+// 前进和倒车分别遍历变曲率抛物线。
+// 触发原因：只比较两挡符号不能验证转速幅值。
+// 预期行为：解析转速与转角的时间中心差分一致。
+TEST(DifferentialFlatnessSolverTest,
+     SteeringDerivativeAgreesWithTimeDifference) {
+    const VehicleParams car(5.0, 1.9, 3.0, 0.47728);
+    for (int sign : {-1, 1}) {
+        constexpr double DU = 1e-5;
+        constexpr double SPEED = 0.5;
+        DifferentialFlatnessInput input;
+        input.direction_sign = sign;
+        input.x = {1.0 - DU, 1.0, 1.0 + DU};
+        input.x_d1.assign(3, 1.0);
+        input.x_d2 = input.y_d3 = input.x_d3 = input.a = {0.0, 0.0, 0.0};
+        input.y_d2.assign(3, 0.1);
+        input.v.assign(3, SPEED * sign);
+        const double dt = std::hypot(1.0, 0.1) * DU / SPEED;
+        input.t = {0.0, dt, 2.0 * dt};
+        input.y.reserve(3);
+        input.theta.reserve(3);
+        input.y_d1.reserve(3);
+        for (double u : input.x) {
+            input.y.push_back(0.05 * u * u);
+            input.y_d1.push_back(0.1 * u);
+            input.theta.push_back(std::atan(0.1 * u) + (sign < 0 ? PI : 0.0));
+        }
+        const auto result = DifferentialFlatnessSolver({}).solve(input, car);
+        ASSERT_TRUE(result.success);
+        const auto& points = result.points;
+        EXPECT_NEAR((points[2].getDelta() - points[0].getDelta()) / (2.0 * dt),
+                    points[1].getDeltaDot(), 1e-10);
+    }
+}
 }  // namespace apa_post_processor

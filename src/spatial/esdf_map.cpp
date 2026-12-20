@@ -34,6 +34,7 @@ ESDFMap::ESDFMap(const GridMap& grid_map) {
     // 一侧就产生斥力，轨迹在跨出去之前就被推回。可用区域每边缩小一个
     // 栅格（四数据集路径离边界 ≥7 m，零实际影响；贴边障碍至多被加厚一
     // 格，已逐集核实无路径经过）
+    occupancy_ = occ_data;
     std::vector<uint8_t> occ_bordered = occ_data;
     for (int col = 0; col < width_; ++col) {
         occ_bordered[static_cast<GridIndex>(getIndex(0, col))] = 1;
@@ -145,6 +146,41 @@ double ESDFMap::interpolateDist(double x, double y) const {
         dist_data[params.idx_tl] +
         (dist_data[params.idx_tr] - dist_data[params.idx_tl]) * col_ratio;
     return dist_row_lower + (dist_row_upper - dist_row_lower) * row_ratio;
+}
+
+std::pair<double, Eigen::Vector2d> ESDFMap::getDistAndDerivative(
+    double x, double y) const {
+    if (!std::isfinite(x) || !std::isfinite(y) || size_ == 0) {
+        throw std::invalid_argument("Invalid ESDF derivative query");
+    }
+    const double px = std::clamp(x, origin_.x, origin_.x + width_ * resolution_);
+    const double py = std::clamp(y, origin_.y, origin_.y + height_ * resolution_);
+    const auto cell = this->calBilinearParams(px, py);
+    const double bl = distance_data_[cell.idx_bl];
+    const double br = distance_data_[cell.idx_br];
+    const double tl = distance_data_[cell.idx_tl];
+    const double tr = distance_data_[cell.idx_tr];
+    const double bottom = bl + (br - bl) * cell.col_ratio;
+    const double top = tl + (tr - tl) * cell.col_ratio;
+    double value = bottom + (top - bottom) * cell.row_ratio;
+    Eigen::Vector2d grad(
+        ((br - bl) + ((tr - tl) - (br - bl)) * cell.row_ratio) * inv_resolution_,
+        (top - bottom) * inv_resolution_);
+    if (!this->inMap(x, y)) {
+        out_of_map_queries_.fetch_add(1, std::memory_order_relaxed);
+        const double distance = std::hypot(x - px, y - py);
+        // 投影到边外时，法向只剩穿透深度导数，切向仍对边界场求导。
+        if (distance > 0.0) {
+            value -= distance;
+            if (x != px) {
+                grad.x() = (px - x) / distance;
+            }
+            if (y != py) {
+                grad.y() = (py - y) / distance;
+            }
+        }
+    }
+    return {value, grad};
 }
 
 std::pair<double, Eigen::Vector2d> ESDFMap::recoveredFieldOutside(

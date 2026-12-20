@@ -1364,9 +1364,9 @@ public:
 
 TEST(SQPAlgorithm, RejectsNaNCostInMerit)
 {
-    // 测试目的：验证 computeMerit() 遇到非有限代价时返回 +inf，导致线搜索失败、solve 返回 false
-    // 流程：用 NaNCost 构造 OCP，保证 QP 装配合法但 merit 非有限，调用 solve
-    // 预期效果：solve 返回 false
+    // 测试目的：非有限标量不能绕过判停。
+    // 流程：用导数有限的NaN代价，开关线搜索分别调用。
+    // 预期效果：两者均在调用QP前拒绝，且不输出脏解。
     const int nx = 2, nu = 1, N = 3;
     MultiStageOCP ocp;
     StageSegment segment;
@@ -1385,8 +1385,14 @@ TEST(SQPAlgorithm, RejectsNaNCostInMerit)
     SQPSolver solver(std::make_unique<DenseQPSolver>());
     Trajectory init_guess = makeZeroTrajectory(N, nx, nu);
     Trajectory solution;
-    EXPECT_FALSE(solver.solve(ocp, init_guess, solution))
-        << "Should return false when merit function contains NaN";
+    for (bool search : {false, true}) {
+        solver.options().use_line_search = search;
+        EXPECT_FALSE(solver.solve(ocp, init_guess, solution));
+        EXPECT_TRUE(solution.x.empty());
+        EXPECT_EQ(solver.report().reason, StopReason::NUMERICAL_ERROR);
+        ASSERT_EQ(solver.report().iterations.size(), 1u);
+        EXPECT_FALSE(solver.report().iterations.front().attempted);
+    }
 }
 
 // ===================== 测试：Full SQP 对非下降方向严格拒绝 =====================
@@ -1434,6 +1440,10 @@ TEST(SQPAlgorithm, LineSearchRejectsNonDescentDeltaInFullSQP)
     Trajectory solution;
     EXPECT_FALSE(solver.solve(ocp, init_guess, solution))
         << "Full SQP non-descent direction should be rejected by line search";
+    EXPECT_EQ(solver.report().reason, StopReason::NO_ACCEPTABLE_STEP);
+    EXPECT_EQ(solver.report().accepted, 0);
+    ASSERT_FALSE(solver.report().iterations.empty());
+    EXPECT_GT(solver.report().iterations.back().trials, 1);
 
     // delta 不应被应用到 current_traj_
     const Trajectory& current = solver.currentTraj();

@@ -13,17 +13,18 @@
 #include "../qp/qp_solver.h"
 #include "../qp/soft_constraint_validation.h"
 #include "../util/trajectory.h"
+#include "iteration_report.h"
 
 namespace stc_SQP {
 // SQP 求解器选项
 struct SQPSolverOptions {
     // 最大 SQP 迭代次数
     int max_iter = 10;
-    // KKT 残差收敛阈值
+    // 打靶缺陷阈值，保留历史字段名
     double kkt_tol = 1e-6;
     // 约束违反收敛阈值
     double constr_viol_tol = 1e-6;
-    // 平稳性收敛阈值（用于 delta 步长判停）
+    // QP原始增量无穷范数阈值
     double stationarity_tol = 1e-6;
     // 是否启用实时迭代（RTI）；本次 solve 若含换挡点则局部降级为 Full SQP
     bool use_rti = false;
@@ -85,10 +86,16 @@ public:
     const SQPSolverOptions& options() const { return options_; }
     // 本次 solve 是否因换挡点而触发 RTI 降级
     bool rtiDowngraded() const { return rti_downgraded_; }
-    // 本次 solve 是否达到收敛（RTI 模式下表示单步 QP 成功）
+    // 本次调用的诊断，下一次solve时重置。
+    const SolveReport& report() const { return report_; }
+    // 仅Full SQP满足判停条件时返回真。
     bool converged() const { return converged_; }
 
 protected:
+    // 以统一索引生成代价求值上下文。
+    CostContext costContext(int k) const;
+    // 统一汇总轨迹实际残差，或QP全步预测残差。
+    bool evaluateResiduals(const Trajectory& trajectory, bool model, Residuals& out) const;
     // 单次 SQP 迭代
     bool iterate();
     // 校验 OCP 与初始猜测维度
@@ -100,7 +107,7 @@ protected:
     // 装配 QP 数据：cost、box bounds（一般约束已在 linearize 中装配）
     bool assembleQP();
     // 装配代价项到 QP；若输出维度或数值非法返回 false（串行入口）
-    bool assembleCost(int global_k, const StageSegment& segment, const Vector& x,
+    bool assembleCost(int global_k, const std::shared_ptr<CostTerm>& cost, const Vector& x,
         const Vector& u);
     // 装配代价项到 QP 的实际实现，允许传入外部 cost 列表与 scratch buffer（供并行路径使用）
     bool assembleCostImpl(int global_k, const CostTerm& cost_term,
@@ -114,7 +121,7 @@ protected:
         const std::vector<std::shared_ptr<Constraint>>& constraints, Vector& local_x_next,
         Matrix& local_A, Matrix& local_B);
     // 统一封装的一般约束求值：含异常、维度、有限性检查。
-    // 用于 computeConstraintViolation / checkConvergence 等仅需 g 的路径。
+    // 用于 试步 等仅需 g 的路径。
     bool evaluateConstraintValue(const Constraint& constraint, const Vector& x,
         const Vector& u, const Vector& p, int global_k, bool in_parallel, Vector& g) const;
     // 统一封装的一般约束线性化：含异常、维度、有限性检查。
@@ -124,21 +131,37 @@ protected:
         Vector& g, Matrix& Cx, Matrix& Cu) const;
     // 求解 QP：严格检查 QPSolverStatus，失败时 delta_traj_ 不可用
     bool solveQP();
-    bool lineSearch(double& alpha);
-    // 计算轨迹的 merit function：cost + merit_penalty * 约束违反（L1）
+    // 用同一模型选择步长，成功后原子替换轨迹。
+    bool acceptStep(IterationReport& record);
+    // 求轨迹实际目标，含松弛和硬违反。
     double computeMerit(const Trajectory& traj) const;
-    // 计算当前 QP 方向的 merit function 方向导数（用于 Armijo 条件）
-    double computeDirectionalDerivative() const;
-    // 计算轨迹的约束违反量（一般约束 + box bound 的 L1 正部）
-    double computeConstraintViolation(const Trajectory& traj) const;
-    // 收敛判断：综合 delta 步长、动力学残差、约束与边界违反量
-    bool checkConvergence();
+    // 未缩放步长与实际残差共同判停。
+    bool checkConvergence(const IterationReport& record) const;
     // 流形更新：必须调用 dynamics()->retract() 处理 theta；
     // 若模型回调异常或结果非有限，返回 false。
     bool applyRetraction(const MultiStageOCP& ocp, const Trajectory& current, double alpha,
         const Trajectory& delta, Trajectory& result);
 
 protected:
+    // 每次求解只生成一次全局步索引。
+    struct Step {
+        // 原始段号。
+        int segment_idx;
+        // 段内步号。
+        int step_in_segment;
+        // 全局区间号。
+        int global_k;
+        // 实际时间间隔。
+        double dt;
+    };
+    // 并行装配和试步共用同一序列。
+    std::vector<Step> steps_;
+    // 一般行到松弛下标的反向映射，硬行为-1。
+    std::vector<std::vector<int>> soft_index_;
+    // 本次调用的全部迭代。
+    SolveReport report_;
+    // 回缩缓冲区，避免试步中断污染已接受点。
+    Trajectory trial_;
     // QP 求解器
     std::unique_ptr<QPSolver> qp_solver_;
     // QP 数据容器
@@ -167,8 +190,12 @@ protected:
     Vector lin_x_next_;
     Matrix lin_A_;
     Matrix lin_B_;
-    // computeConstraintViolation / checkConvergence 的约束值 scratch buffer
+    // 试步 的约束值 scratch buffer
     mutable Vector mutable_g_;
+    // 全局节点的真实边界，含共享点交集。
+    std::vector<NodeBounds> bounds_;
+    // 显式末点没有控制。
+    Vector empty_u_;
     // 终端代价评估使用的零控制缓存
     Vector zero_u_;
     // 按 solve() 预分配一次：每线程持有独立 Constraint clone 副本，

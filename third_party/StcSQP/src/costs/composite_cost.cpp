@@ -63,6 +63,13 @@ void CompositeCost::hessian(const Vector& x, const Vector& u, Matrix& Q, Matrix&
 void CompositeCost::evaluateGradientAndHessian(const Vector& x, const Vector& u, double& cost,
     Vector& q, Vector& r, Matrix& Q, Matrix& R, Matrix& S) const
 {
+    const Vector empty;
+    this->evaluateStage({0.0, empty, false}, x, u, cost, q, r, Q, R, S);
+}
+
+void CompositeCost::evaluateStage(const CostContext& context, const Vector& x, const Vector& u,
+        double& cost, Vector& q, Vector& r, Matrix& Q, Matrix& R, Matrix& S) const
+{
     const int nx = x.size();
     const int nu = u.size();
     cost = 0.0;
@@ -75,7 +82,12 @@ void CompositeCost::evaluateGradientAndHessian(const Vector& x, const Vector& u,
     Vector term_q(nx), term_r(nu);
     Matrix term_Q(nx, nx), term_R(nu, nu), term_S(nu, nx);
     for (const auto& term : terms_) {
-        term->evaluateGradientAndHessian(x, u, term_cost, term_q, term_r, term_Q, term_R, term_S);
+        term->evaluateStage(context, x, u, term_cost, term_q, term_r, term_Q, term_R, term_S);
+        if (term_q.size() != nx || term_r.size() != nu || term_Q.rows() != nx ||
+            term_Q.cols() != nx || term_R.rows() != nu || term_R.cols() != nu ||
+            term_S.rows() != nu || term_S.cols() != nx) {
+            throw std::invalid_argument("CompositeCost: inconsistent stage dimensions");
+        }
         cost += term_cost;
         q += term_q;
         r += term_r;

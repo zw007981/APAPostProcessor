@@ -64,10 +64,12 @@ DenseQPSolver::Layout DenseQPSolver::buildLayout(const QPData& qp_data) const {
     layout.nx = qp_data.nx;
     layout.nu = qp_data.nu;
     layout.ng = qp_data.ng_max;
-    layout.has_soft = qp_data.soft_config != nullptr && qp_data.soft_config->ns > 0;
-    layout.ns = layout.has_soft ? qp_data.soft_config->ns : 0;
-    layout.n_var = (layout.N + 1) * layout.nx + layout.N * layout.nu +
-                   layout.N * layout.ns;
+    layout.offsets.resize(layout.N + 2, 0);
+    for (int k = 0; k <= layout.N; ++k) {
+        layout.offsets[k+1] = layout.offsets[k] + qp_data.softAt(k).ns;
+    }
+    layout.has_soft = layout.offsets.back() > 0;
+    layout.n_var = layout.sOffset(layout.N + 1);
     return layout;
 }
 
@@ -89,7 +91,6 @@ void DenseQPSolver::assembleCost(const QPData& qp_data, const Layout& layout,
     const int N = layout.N;
     const int nx = layout.nx;
     const int nu = layout.nu;
-    const int ns = layout.ns;
     H = Matrix::Zero(layout.n_var, layout.n_var);
     g = Vector::Zero(layout.n_var);
     // 阶段状态代价 Q、q
@@ -107,11 +108,12 @@ void DenseQPSolver::assembleCost(const QPData& qp_data, const Layout& layout,
         H.block(u_off, x_off, nu, nx) += qp_data.S[k];
         H.block(x_off, u_off, nx, nu) += qp_data.S[k].transpose();
     }
-    if (layout.has_soft && ns > 0) {
-        for (int k = 0; k < N; ++k) {
-            const int s_off = layout.sOffset(k);
-            H.block(s_off, s_off, ns, ns).diagonal() += qp_data.soft_config->Zu;
-            g.segment(s_off, ns) += qp_data.soft_config->zu;
+    for (int k = 0; k <= N; ++k) {
+        const auto& soft = qp_data.softAt(k);
+        if (soft.ns > 0) {
+            const int offset = layout.sOffset(k);
+            H.block(offset, offset, soft.ns, soft.ns).diagonal() += soft.Zu;
+            g.segment(offset, soft.ns) += soft.zu;
         }
     }
 }
@@ -151,26 +153,15 @@ void DenseQPSolver::assembleInequalityConstraints(const QPData& qp_data,
     const int nx = layout.nx;
     const int nu = layout.nu;
     const int ng = layout.ng;
-    const int ns = layout.ns;
     const bool x0_fixed = isInitialStateFixed(qp_data);
     // 最大可能不等式行数：状态上下界 + 控制上下界 + 普通约束 + slack 非负
-    const int max_ineq = 2 * (N + 1) * nx + 2 * N * nu + N * ng + N * ns;
+    const int max_ineq = 2 * (N + 1) * nx + 2 * N * nu + (N + 1) * ng + layout.offsets.back();
     A_ineq = Matrix::Zero(max_ineq, layout.n_var);
     b_ineq = Vector::Zero(max_ineq);
     int row = 0;
     row = appendStateBounds(qp_data, layout, x0_fixed, A_ineq, b_ineq, row);
     row = appendControlBounds(qp_data, layout, A_ineq, b_ineq, row);
-    // 软约束行号映射：普通约束行 -> 局部 slack 变量索引
-    std::vector<int> soft_local(ng, -1);
-    if (layout.has_soft && ns > 0) {
-        for (int s = 0; s < ns; ++s) {
-            const int idx = qp_data.soft_config->idxs[s];
-            if (idx >= 0 && idx < ng) {
-                soft_local[idx] = s;
-            }
-        }
-    }
-    row = appendGeneralConstraints(qp_data, layout, soft_local, A_ineq, b_ineq, row);
+    row = appendGeneralConstraints(qp_data, layout, A_ineq, b_ineq, row);
     row = appendSlackNonNegativity(layout, A_ineq, b_ineq, row);
     // 截断到实际使用行数
     A_ineq.conservativeResize(row, layout.n_var);
@@ -195,7 +186,7 @@ int DenseQPSolver::appendStateBounds(const QPData& qp_data, const Layout& layout
                     ++row;
                 }
             }
-            if (std::isfinite(lb) && std::abs(lb - ub) > tol_) {
+            if (std::isfinite(lb) && (!x0_fixed || k != 0)) {
                 A_ineq.row(row).setZero();
                 A_ineq(row, x_off + i) = -1.0;
                 b_ineq(row) = -lb;
@@ -221,7 +212,7 @@ int DenseQPSolver::appendControlBounds(const QPData& qp_data, const Layout& layo
                 b_ineq(row) = ub;
                 ++row;
             }
-            if (std::isfinite(lb) && std::abs(lb - ub) > tol_) {
+            if (std::isfinite(lb)) {
                 A_ineq.row(row).setZero();
                 A_ineq(row, u_off + i) = -1.0;
                 b_ineq(row) = -lb;
@@ -233,25 +224,29 @@ int DenseQPSolver::appendControlBounds(const QPData& qp_data, const Layout& layo
 }
 
 int DenseQPSolver::appendGeneralConstraints(const QPData& qp_data, const Layout& layout,
-    const std::vector<int>& soft_local,
     Matrix& A_ineq, Vector& b_ineq, int row) const {
     const int N = layout.N;
     const int nx = layout.nx;
     const int nu = layout.nu;
-    const int ng = layout.ng;
-    const int ns = layout.ns;
-    for (int k = 0; k < N; ++k) {
+    for (int k = 0; k <= N; ++k) {
         const int x_off = layout.xOffset(k);
         const int u_off = layout.uOffset(k);
         const int s_off = layout.sOffset(k);
-        for (int j = 0; j < ng; ++j) {
+        const auto& soft = qp_data.softAt(k);
+        std::vector<int> soft_local(qp_data.active_rows[k], -1);
+        for (int i = 0; i < soft.ns; ++i) {
+            soft_local[soft.idxs[i]] = i;
+        }
+        for (int j = 0; j < qp_data.active_rows[k]; ++j) {
             const double rhs = qp_data.d[k](j);
             if (!std::isfinite(rhs)) {
                 continue;
             }
             A_ineq.row(row).setZero();
             A_ineq.block(row, x_off, 1, nx) = qp_data.C[k].row(j);
-            A_ineq.block(row, u_off, 1, nu) = qp_data.D[k].row(j);
+            if (k < N) {
+                A_ineq.block(row, u_off, 1, nu) = qp_data.D[k].row(j);
+            }
             const int local_s = soft_local[j];
             if (local_s >= 0) {
                 A_ineq(row, s_off + local_s) = -1.0;
@@ -266,16 +261,11 @@ int DenseQPSolver::appendGeneralConstraints(const QPData& qp_data, const Layout&
 int DenseQPSolver::appendSlackNonNegativity(const Layout& layout,
     Matrix& A_ineq, Vector& b_ineq, int row) const {
     const int N = layout.N;
-    const int ns = layout.ns;
-    if (ns <= 0) {
-        return row;
-    }
-    const Matrix neg_identity = -Matrix::Identity(ns, ns);
-    for (int k = 0; k < N; ++k) {
-        const int s_off = layout.sOffset(k);
-        A_ineq.block(row, s_off, ns, ns) = neg_identity;
-        b_ineq.segment(row, ns).setZero();
-        row += ns;
+    for (int k = 0; k <= N; ++k) {
+        for (int i = 0; i < layout.slackCount(k); ++i) {
+            A_ineq(row, layout.sOffset(k) + i) = -1.0;
+            b_ineq(row++) = 0.0;
+        }
     }
     return row;
 }
@@ -323,10 +313,16 @@ QPSolverStatus DenseQPSolver::solveActiveSet(const Assembly& assembly, Vector& z
         rhs.head(n_var) = -assembly.g;
         rhs.segment(n_var, n_act) = b_act.head(n_act);
         Eigen::LDLT<Matrix> ldlt(KKT.topLeftCorner(n_var + n_act, n_var + n_act));
-        if (ldlt.info() != Eigen::Success) {
-            return QPSolverStatus::UNKNOWN_ERROR;
+        const int dim = n_var + n_act;
+        const auto system = KKT.topLeftCorner(dim, dim);
+        if (ldlt.info() == Eigen::Success) {
+            sol.head(dim) = ldlt.solve(rhs.head(dim));
         }
-        sol.head(n_var + n_act) = ldlt.solve(rhs.head(n_var + n_act));
+        // 纯末点目标可能使部分状态没有对角曲率，保留可逆不定系统。
+        if (ldlt.info() != Eigen::Success || !sol.head(dim).allFinite() ||
+            (system * sol.head(dim) - rhs.head(dim)).norm() > 1e-9) {
+            sol.head(dim) = system.fullPivLu().solve(rhs.head(dim));
+        }
         if (!sol.head(n_var + n_act).allFinite()) {
             return QPSolverStatus::NAN_IN_SOLUTION;
         }
@@ -392,15 +388,17 @@ void DenseQPSolver::writeSolution(const Vector& z, const Layout& layout,
     const int N = layout.N;
     const int nx = layout.nx;
     const int nu = layout.nu;
-    const int ns = layout.ns;
-    qp_sol.resize(N, nx, nu, ns);
+    qp_sol.resize(N, nx, nu);
+    if (layout.has_soft) {
+        qp_sol.s.resize(N + (layout.slackCount(N) > 0));
+    }
     for (int k = 0; k <= N; ++k) {
         qp_sol.x[k] = z.segment(layout.xOffset(k), nx);
-    }
-    for (int k = 0; k < N; ++k) {
-        qp_sol.u[k] = z.segment(layout.uOffset(k), nu);
-        if (ns > 0) {
-            qp_sol.s[k] = z.segment(layout.sOffset(k), ns);
+        if (k < N) {
+            qp_sol.u[k] = z.segment(layout.uOffset(k), nu);
+        }
+        if (layout.slackCount(k) > 0) {
+            qp_sol.s[k] = z.segment(layout.sOffset(k), layout.slackCount(k));
         }
     }
 }

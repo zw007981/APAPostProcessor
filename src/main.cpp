@@ -182,13 +182,22 @@ int main(int argc, char* argv[]) {
                 {{"color", visualizer::Pen::RED}, {"label", "Original Path"}});
         }
         if (result.success && !optimized.empty()) {
+            // 已验收的预处理回退和降级解使用各自来源的图例。
+            auto label = scene->algorithmName() + " Optimized";
+            if (result.nmpc_report.is_object()) {
+                if (result.output_level == OutputLevel::kFallback) {
+                    label = "Preprocessing fallback";
+                } else if (result.output_level == OutputLevel::kDegraded) {
+                    label = "NMPC Degraded";
+                }
+            }
             visualizer.plotTrajectory(
                 optimized, scene->vehicleParams(), &scene->footprintModel(),
                 &scene->esdfMap(), &scene->gridMap(),
                 /*draw_swept_area=*/true,
                 /*draw_start_end=*/false,
                 {{"color", visualizer::Pen::GREEN},
-                 {"label", scene->algorithmName() + " Optimized"}});
+                 {"label", label}});
         }
         if (!init_traj.empty() || !optimized.empty()) {
             visualizer.save(std::string(PROJECT_ROOT_DIR) + "/fig");

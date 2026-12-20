@@ -11,7 +11,7 @@ struct SpeedProfilePlannerConfig {
     double max_v_forward = 1.389;
     // 倒车极限速度 (m/s)
     double max_v_reverse = 1.0;
-    // 空间加速度变化率上限
+    // QP限制单位弧长的加速度变化(s⁻²)，时间跃度见max_jerk
     double max_jerk_proxy = 3.0;
     // 贴合参考速度权重
     double weight_v_ref = 10.0;
@@ -19,17 +19,19 @@ struct SpeedProfilePlannerConfig {
     double weight_a_sq = 2.0;
     // Jerk 惩罚权重
     double weight_jerk_sq = 80.0;
-    // 时间戳反积分死区保护 (m/s)
+    // 保留旧配置兼容，时间恢复不使用分母下限
     double time_reintegration_epsilon = 1e-3;
     // 最大允许侧向加速度 (m/s^2)
     double max_lateral_accel = 1.0;
     // ESDF 危险裕度 (m)
     double esdf_danger_margin = 0.5;
+    // 极短段的时间跃度上限(m/s³)，空间约束见max_jerk_proxy
+    double max_jerk = 10.0;
 };
 
 // 速度规划输入：密集配点的弧长、曲率与最小 ESDF 距离。
 struct SpeedProfileInput {
-    // 各配点的物理弧长 s_i (m)，必须非递减
+    // 各配点的物理弧长 s_i (m)，必须严格递增
     std::vector<double> s;
     // 各配点的曲率 kappa(s_i) (1/m)
     std::vector<double> kappa;
@@ -48,7 +50,7 @@ struct SpeedProfileResult {
     std::vector<double> a;
     // 物理时间戳 t_i (s)
     std::vector<double> t;
-    // 原始 QP 变量 b_i = v_i^2
+    // 投影到速度边界后的速度平方，极短段由起停曲线给出
     std::vector<double> b;
     std::string status_msg;
 };
@@ -75,14 +77,14 @@ class SpeedProfilePlanner {
     std::vector<double> computeSpeedLimitSquared(
         const SpeedProfileInput& input,
         const std::vector<int>& direction_signs) const;
-    // 组装 QP 并求解
+    // 组装QP并按建模时的停车标记恢复速度和时间
     SpeedProfileResult solveQp(const SpeedProfileInput& input,
                                const VehicleParams& vehicle_params,
                                const std::vector<int>& direction_signs,
                                const std::vector<std::size_t>& cusp_indices,
                                double initial_velocity) const;
-    // 由 b_i 与方向符号反推 v/a/t
-    void recoverVelocityAndTime(const std::vector<double>& b,
+    // 从结果中的速度平方恢复带符号状态与时间，stop为停车等式标记
+    void recoverVelocityAndTime(const std::vector<bool>& stop,
                                 const std::vector<int>& direction_signs,
                                 const std::vector<double>& s,
                                 SpeedProfileResult& result) const;

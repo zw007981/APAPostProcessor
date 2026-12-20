@@ -9,22 +9,13 @@
 
 namespace apa_post_processor {
 namespace {
-// 将机动段方向枚举映射为速度规划使用的 +/-1 符号
-int DirectionToSign(Direction direction) {
-    switch (direction) {
-        case Direction::BACKWARD:
-            return -1;
-        case Direction::FORWARD:
-            return 1;
-        case Direction::PIVOT:
-            return 0;
-        case Direction::UNKNOWN:
-        default:
-            LOG_WARN("DirectionToSign: UNKNOWN direction treated as FORWARD");
-            return 1;
-    }
+// 独立拟合后的端点只能有数值舍入差，退化弦也不能改写车头。
+bool MatchesPose(const TrajectoryPoint& point, const TrajectoryPoint& anchor) {
+    return std::hypot(point.x - anchor.x, point.y - anchor.y) <= 1e-8 &&
+           std::abs(std::remainder(point.theta - anchor.theta, 2.0 * PI)) <=
+               1e-8;
 }
-}  // namespace
+}
 
 PreprocessingPipeline::PreprocessingPipeline(
     const PreprocessingPipelineConfig& config,
@@ -41,6 +32,8 @@ PreprocessingPipeline::PreprocessingPipeline(
                   std::to_string(config.collision_safety_margin));
           }
           auto c = config;
+          c.bspline.fix_short_tangents = true;
+          c.speed.max_jerk = c.resampler.max_jerk;
           c.bspline.collision_margin = c.collision_safety_margin;
           return c;
       }()),
@@ -57,7 +50,11 @@ PreprocessingPipeline::PreprocessingPipeline(
 PreprocessingPipelineResult PreprocessingPipeline::run(
     const Path& path, double initial_velocity,
     double initial_steer_angle) const {
-    validateInputs(path);
+    this->validateInputs(path);
+    if (!std::isfinite(initial_velocity) ||
+        !std::isfinite(initial_steer_angle)) {
+        throw std::invalid_argument("Non-finite initial state");
+    }
     const auto t_start = std::chrono::steady_clock::now();
 
     PreprocessingPipelineResult result;
@@ -65,6 +62,7 @@ PreprocessingPipelineResult PreprocessingPipeline::run(
     result.hard_margin_used = config_.collision_safety_margin;
     result.soft_margin_used = config_.corridor.soft_margin;
     result.outer_row_num_used = footprint_model_.getOuterRowNum();
+    result.original_z_ref.reserve(path.size());
     path.forEach([&result](const TrajectoryPoint& pt) {
         result.original_z_ref.push_back(pt);
     });
@@ -81,15 +79,34 @@ PreprocessingPipelineResult PreprocessingPipeline::run(
     // 逐 Maneuver 执行 B 样条平滑 → 速度规划 → 微分平坦
     for (std::size_t i = 0; i < maneuver_count; ++i) {
         const auto& maneuver = maneuvers[i];
-        // PIVOT 段无纵向位移，跳过
-        if (maneuver.direction == Direction::PIVOT) {
-            continue;
+        // 自行车模型不能在原地改变车头方向，禁止跨过未知段。
+        const auto direction = maneuver.direction;
+        if (direction != Direction::FORWARD &&
+            direction != Direction::BACKWARD) {
+            result.status_msg =
+                (direction == Direction::PIVOT ? "PIVOT" : "UNKNOWN") +
+                std::string(" at maneuver ") + std::to_string(i);
+            return result;
         }
-        // 仅第一个机动段的起始速度可能非零
-        const double seg_initial_v = (i == 0) ? initial_velocity : 0.0;
-        // 该段所有密集配点的方向符号一致
-        const int dir_sign = DirectionToSign(maneuver.direction);
-
+        const double length = maneuver.length();
+        if (maneuver.size() < 2 ||
+            !std::all_of(maneuver.begin(), maneuver.end(),
+                         [](const auto& point) {
+                             return std::isfinite(point.x) &&
+                                    std::isfinite(point.y) &&
+                                    std::isfinite(point.theta);
+                         }) ||
+            !std::isfinite(length) || length <= 0.0) {
+            result.status_msg =
+                "Invalid geometry at maneuver " + std::to_string(i);
+            return result;
+        }
+        const double seg_initial_v = i == 0 ? initial_velocity : 0.0;
+        const int dir_sign = direction == Direction::FORWARD ? 1 : -1;
+        if (dir_sign * seg_initial_v < 0.0) {
+            result.status_msg = "Initial velocity conflicts with direction";
+            return result;
+        }
         auto seg_start = std::chrono::steady_clock::now();
         // B 样条平滑
         auto smooth_result = bspline_smoother_.smooth(maneuver);
@@ -98,7 +115,10 @@ PreprocessingPipelineResult PreprocessingPipeline::run(
                                 seg_bspline_end - seg_start)
                                 .count();
 
-        if (!smooth_result.success) {
+        if (!smooth_result.success || smooth_result.dense_points.size() < 2 ||
+            (smooth_result.degenerate &&
+             smooth_result.max_intrusion_depth >
+                 config_.bspline.collision_validation_tolerance)) {
             result.status_msg =
                 "BSplineSmoother failed at maneuver " + std::to_string(i) +
                 ": max_intrusion_depth=" +
@@ -112,11 +132,13 @@ PreprocessingPipelineResult PreprocessingPipeline::run(
             const auto& dp = smooth_result.dense_points;
             for (std::size_t k = 1; k < dp.size(); ++k) {
                 const double ds = dp[k].s - dp[k - 1].s;
-                if (ds < 1e-9) continue;
+                if (ds < 1e-9) {
+                    continue;
+                }
                 const double dtheta =
                     std::remainder(dp[k].theta - dp[k - 1].theta, 2.0 * M_PI);
                 const double kappa = dtheta / ds;
-                if (std::abs(kappa) > max_abs_k) max_abs_k = std::abs(kappa);
+                max_abs_k = std::max(max_abs_k, std::abs(kappa));
             }
             LOG_FMT_INFO(
                 "BSpline M{}: arc={:.2f}m pts={} max|κ|={:.4f} (limit={:.2f})",
@@ -125,7 +147,7 @@ PreprocessingPipelineResult PreprocessingPipeline::run(
         }
 
         // 构造速度规划输入
-        auto speed_input = buildSpeedProfileInput(smooth_result);
+        auto speed_input = this->buildSpeedProfileInput(smooth_result);
 
         // 为每点生成完整的方向符号数组（单段内所有点方向一致）
         std::vector<int> full_direction_signs(speed_input.s.size(), dir_sign);
@@ -148,8 +170,9 @@ PreprocessingPipelineResult PreprocessingPipeline::run(
 
         // 构造微分平坦输入
         auto diff_input =
-            buildDifferentialFlatnessInput(smooth_result, speed_result);
+            this->buildDifferentialFlatnessInput(smooth_result, speed_result);
 
+        diff_input.direction_sign = dir_sign;
         // 微分平坦补全
         auto diff_result = diff_flat_solver_.solve(diff_input, vehicle_params_);
         auto seg_diff_end = std::chrono::steady_clock::now();
@@ -164,6 +187,17 @@ PreprocessingPipelineResult PreprocessingPipeline::run(
             return result;
         }
 
+        // 共享端点取输入原值，防止独立求值的舍入差累积到停车窗。
+        auto& first = diff_result.points.front();
+        auto& last = diff_result.points.back();
+        if (!MatchesPose(first, maneuver.points.front()) ||
+            !MatchesPose(last, maneuver.points.back())) {
+            result.status_msg =
+                "Endpoint pose mismatch at maneuver " + std::to_string(i);
+            return result;
+        }
+        static_cast<Pose&>(first) = maneuver.points.front();
+        static_cast<Pose&>(last) = maneuver.points.back();
         PerManeuverOutput output;
         output.smooth_result = std::move(smooth_result);
         output.speed_result = std::move(speed_result);
@@ -176,8 +210,9 @@ PreprocessingPipelineResult PreprocessingPipeline::run(
     std::vector<AdaptiveResamplerSegmentInput> resampler_segments;
     resampler_segments.reserve(maneuver_count);
     for (const auto& output : per_maneuver_outputs) {
-        resampler_segments.push_back(buildAdaptiveResamplerSegmentInput(
+        resampler_segments.push_back(this->buildAdaptiveResamplerSegmentInput(
             output.smooth_result, output.diff_flat_result, output.direction));
+        resampler_segments.back().times = output.speed_result.t;
     }
 
     // 透传各阶段中间产物（调试开关）
@@ -202,6 +237,7 @@ PreprocessingPipelineResult PreprocessingPipeline::run(
 
     result.z_ref = std::move(resample_result.points);
     result.delta_t = std::move(resample_result.delta_t);
+    result.interval_directions = std::move(resample_result.interval_directions);
     result.final_dimension = resample_result.final_dimension;
 
     // 静态安全走廊构建（可选）
@@ -257,13 +293,9 @@ SpeedProfileInput PreprocessingPipeline::buildSpeedProfileInput(
     const auto knot_vector =
         bspline_smoother_.buildKnotVector(control_point_count);
 
-    input.s.reserve(n_points);
-    input.kappa.reserve(n_points);
-    input.min_esdf_dist.reserve(n_points);
-
     for (const auto& dpd : dense_points) {
         input.s.push_back(dpd.s);
-        input.min_esdf_dist.push_back(computeMinEsdfDistAtPoint(dpd));
+        input.min_esdf_dist.push_back(this->computeMinEsdfDistAtPoint(dpd));
 
         // 从 B 样条基函数导数计算曲率
         BSplineSmoother::BasisPack bp;

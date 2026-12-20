@@ -23,12 +23,14 @@ QPData::QPData(int N, int nx, int nu, int ng_max)
     total += N * AlignSize(nx); // b
     total += (N + 1) * AlignSize(nx); // q
     total += N * AlignSize(nu); // r
-    total += N * AlignSize(ng_max * nx); // C
+    total += (N + 1) * AlignSize(ng_max * nx); // C
     total += N * AlignSize(ng_max * nu); // D (general constraint w.r.t. u)
-    total += N * AlignSize(ng_max); // d
+    total += (N + 1) * AlignSize(ng_max); // d
     total += 2 * (N + 1) * AlignSize(nx); // lbx, ubx
     total += 2 * N * AlignSize(nu); // lbu, ubu
     memory_pool_.resize(total, 0.0);
+    active_rows.assign(N + 1, ng_max);
+    active_rows.back() = 0;
     // 映射视图：Eigen::Map 没有默认构造函数，因此先 reserve 精确容量，
     // 再通过 emplace_back 原地构造每个 Map。由于容量已预留，不会发生重分配，
     // 避免触发 Map 的拷贝/移动。每次偏移推进必须调用 AlignSize，保证每个 Map
@@ -74,8 +76,8 @@ QPData::QPData(int N, int nx, int nu, int ng_max)
         r.emplace_back(&memory_pool_[offset], nu);
         offset += AlignSize(nu);
     }
-    C.reserve(N);
-    for (int k = 0; k < N; ++k) {
+    C.reserve(N + 1);
+    for (int k = 0; k <= N; ++k) {
         C.emplace_back(&memory_pool_[offset], ng_max, nx);
         offset += AlignSize(ng_max * nx);
     }
@@ -84,8 +86,8 @@ QPData::QPData(int N, int nx, int nu, int ng_max)
         D.emplace_back(&memory_pool_[offset], ng_max, nu);
         offset += AlignSize(ng_max * nu);
     }
-    d.reserve(N);
-    for (int k = 0; k < N; ++k) {
+    d.reserve(N + 1);
+    for (int k = 0; k <= N; ++k) {
         d.emplace_back(&memory_pool_[offset], ng_max);
         offset += AlignSize(ng_max);
     }
@@ -111,6 +113,15 @@ QPData::QPData(int N, int nx, int nu, int ng_max)
     }
 }
 
+const SoftConstraintConfig& QPData::softAt(int k) const
+{
+    static const SoftConstraintConfig empty;
+    if (!node_soft.empty()) {
+        return node_soft.at(k);
+    }
+    return k < N && soft_config ? *soft_config : empty;
+}
+
 void QPData::reset() {
     std::fill(memory_pool_.begin(), memory_pool_.end(), 0.0);
 }
@@ -125,14 +136,15 @@ bool QPData::hasValidContainerSizes() const {
         static_cast<int>(r.size()) == N &&
         static_cast<int>(lbu.size()) == N &&
         static_cast<int>(ubu.size()) == N &&
-        static_cast<int>(C.size()) == N &&
+        static_cast<int>(C.size()) == N + 1 &&
         static_cast<int>(D.size()) == N &&
-        static_cast<int>(d.size()) == N;
+        static_cast<int>(d.size()) == N + 1;
     const bool np1_stage_ok =
         static_cast<int>(Q.size()) == N + 1 &&
         static_cast<int>(q.size()) == N + 1 &&
         static_cast<int>(lbx.size()) == N + 1 &&
         static_cast<int>(ubx.size()) == N + 1;
-    return n_stage_ok && np1_stage_ok;
+    return n_stage_ok && np1_stage_ok && static_cast<int>(active_rows.size()) == N + 1 &&
+        (node_soft.empty() || static_cast<int>(node_soft.size()) == N + 1);
 }
 } // namespace stc_SQP

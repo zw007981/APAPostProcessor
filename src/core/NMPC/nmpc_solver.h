@@ -5,6 +5,8 @@
 #include <util/trajectory.h>
 
 #include <map>
+#include <mutex>
+#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <tuple>
 
@@ -21,7 +23,19 @@ class NmpcSolver {
    public:
     // 求解结果
     struct Result {
-        // SQP是否收敛；不收敛时trajectory仍写入最新迭代轨迹。
+        // 转换求解与停车诊断，便于离线复现每次退出。
+        nlohmann::json diagnostics() const;
+        // 纯数值收敛与接受点，独立于停车质量检查。
+        stc_SQP::SolveReport report;
+        // 末点相对停车目标的距离和角差，缺失表示无候选。
+        std::optional<double> position_error;
+        // 航向误差以度为单位。
+        std::optional<double> heading_error_deg;
+        // 末点是否满足业务配置，缺失表示未检查。
+        std::optional<bool> terminal_passed;
+        // 节点外圆相对障碍的最小净空。
+        std::optional<double> clearance;
+        // 数值收敛且通过停车质量检查。
         bool converged = false;
         // 优化后的轨迹。状态/控制布局随入口模型不同：Path 直接入口
         // （BicycleModelDelta）为 x=[x,y,theta,v,delta]、u=[a,delta_dot]；
@@ -63,6 +77,8 @@ class NmpcSolver {
     NMPCConfig config_;
     // Path→OCP转换器（仅用于Path入口）
     PathToOcpConverter converter_;
+    // 仅在借出与归还时持锁，求解期间工作区独占。
+    static inline std::mutex CACHE_MUTEX;
     // QPData 对象池缓存：以 (N, nx, nu, ng_max) 为 key，跨实例共享。
     static std::map<std::tuple<int, int, int, int>,
                     std::unique_ptr<stc_SQP::QPData>>

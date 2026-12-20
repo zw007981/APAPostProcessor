@@ -1,5 +1,6 @@
 #include "static_corridor_linear_constraint.h"
 
+#include <cmath>
 #include <stdexcept>
 
 namespace apa_post_processor {
@@ -72,10 +73,12 @@ void StaticCorridorLinearConstraint::evaluate(const stc_SQP::Vector& x,
     const int global_step = global_start_idx_ + local_step;
     const int row_start = global_step * constraints_per_step_;
     const int row_end = row_start + constraints_per_step_;
-    // 对每个约束行计算 C.row(r) * x - d(r) <= 0
+    // 线性化以参考航向为原点，跨切口时把状态移回相邻分支。
+    const double correction = p.size() > 1 ?
+        std::remainder(x(2) - p(1), 2.0 * M_PI) - (x(2) - p(1)) : 0.0;
     for (int r = row_start; r < row_end; ++r) {
         const int local_r = r - row_start;
-        g(local_r) = C_.row(r).dot(x) - d_(r);
+        g(local_r) = C_.row(r).dot(x) + C_(r, 2) * correction - d_(r);
     }
 }
 

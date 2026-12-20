@@ -3,10 +3,16 @@
 #include <stdexcept>
 
 namespace apa_post_processor {
-BicycleModelJerk::BicycleModelJerk(double wheelbase) : wheelbase_(wheelbase) {
-    if (wheelbase_ <= 0.0) {
+BicycleModelJerk::BicycleModelJerk(double wheelbase)
+    : BicycleModelJerk(wheelbase, MAX_STEP) {}
+
+BicycleModelJerk::BicycleModelJerk(double wheelbase, double max_step)
+    : wheelbase_(wheelbase), max_step_(max_step) {
+    if (!std::isfinite(max_step) || max_step <= 0.0 ||
+        !std::isfinite(wheelbase_) || wheelbase_ <= 0.0) {
         throw std::invalid_argument(
-            "BicycleModelJerk: wheelbase must be greater than 0");
+            "BicycleModelJerk: wheelbase and integration step must be "
+            "positive");
     }
 }
 
@@ -58,6 +64,32 @@ void BicycleModelJerk::discretizeAndLinearize(const stc_SQP::Vector& x,
                                               stc_SQP::Matrix& A,
                                               stc_SQP::Matrix& B) const {
     (void)v_sign;
+    if (!std::isfinite(dt) || dt <= 0.0 || dt / max_step_ > MAX_SUBSTEPS) {
+        throw std::invalid_argument("Invalid interval or RK4 budget exceeded");
+    }
+    const int count = std::max(1, static_cast<int>(std::ceil(dt / max_step_)));
+    if (count == 1) {
+        this->integrateStep(x, u, dt, x_next, A, B);
+        return;
+    }
+    // 全区间共享同一控制，B必须累加每一次直接控制贡献。
+    A.setIdentity(NX, NX);
+    B.setZero(NX, NU);
+    stc_SQP::Vector state = x;
+    stc_SQP::Matrix local_a, local_b;
+    for (int i = 0; i < count; ++i) {
+        this->integrateStep(state, u, dt / count, x_next, local_a, local_b);
+        A = (local_a * A).eval();
+        B = (local_a * B + local_b).eval();
+        state = x_next;
+    }
+}
+
+void BicycleModelJerk::integrateStep(const stc_SQP::Vector& x,
+                                     const stc_SQP::Vector& u, double dt,
+                                     stc_SQP::Vector& x_next,
+                                     stc_SQP::Matrix& A,
+                                     stc_SQP::Matrix& B) const {
     // RK4 + 变分方程同步积分
     x_next.resize(NX);
     A.setZero(NX, NX);
@@ -72,30 +104,30 @@ void BicycleModelJerk::discretizeAndLinearize(const stc_SQP::Vector& x,
     stc_SQP::Matrix k1_Psi(NX, NU), k2_Psi(NX, NU), k3_Psi(NX, NU),
         k4_Psi(NX, NU);
     // 阶段 1: t=0
-    evaluate(x, u, k1_x);
-    computeContinuousJacobians(x, A_c, B_c);
+    this->evaluate(x, u, k1_x);
+    this->computeContinuousJacobians(x, A_c, B_c);
     k1_Phi = A_c * Phi;
     k1_Psi = A_c * Psi + B_c;
     // 阶段 2: t=dt/2
     stc_SQP::Vector x_stage = x + 0.5 * dt * k1_x;
-    evaluate(x_stage, u, k2_x);
-    computeContinuousJacobians(x_stage, A_c, B_c);
+    this->evaluate(x_stage, u, k2_x);
+    this->computeContinuousJacobians(x_stage, A_c, B_c);
     stc_SQP::Matrix Phi_stage = Phi + 0.5 * dt * k1_Phi;
     stc_SQP::Matrix Psi_stage = Psi + 0.5 * dt * k1_Psi;
     k2_Phi = A_c * Phi_stage;
     k2_Psi = A_c * Psi_stage + B_c;
     // 阶段 3: t=dt/2 (使用 k2 斜率)
     x_stage = x + 0.5 * dt * k2_x;
-    evaluate(x_stage, u, k3_x);
-    computeContinuousJacobians(x_stage, A_c, B_c);
+    this->evaluate(x_stage, u, k3_x);
+    this->computeContinuousJacobians(x_stage, A_c, B_c);
     Phi_stage = Phi + 0.5 * dt * k2_Phi;
     Psi_stage = Psi + 0.5 * dt * k2_Psi;
     k3_Phi = A_c * Phi_stage;
     k3_Psi = A_c * Psi_stage + B_c;
     // 阶段 4: t=dt
     x_stage = x + dt * k3_x;
-    evaluate(x_stage, u, k4_x);
-    computeContinuousJacobians(x_stage, A_c, B_c);
+    this->evaluate(x_stage, u, k4_x);
+    this->computeContinuousJacobians(x_stage, A_c, B_c);
     Phi_stage = Phi + dt * k3_Phi;
     Psi_stage = Psi + dt * k3_Psi;
     k4_Phi = A_c * Phi_stage;

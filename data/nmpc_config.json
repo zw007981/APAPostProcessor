@@ -1,4 +1,30 @@
 {
   "algorithm": "nmpc",
-  "outer_row_num": 2
+  "outer_row_num": 2,
+  "use_line_search": true,
+  "position_tracking_weight": 10.0,
+  "max_position_deviation_from_ref": 0.2,
+  "phases": {
+    "enabled": true,
+    "short_angle_seed": true,
+    "margin_floor": 0.15,
+    "jerk_weight_floor": 1.0,
+    "deadband_cap": 0.18,
+    "length_weight": 0.1,
+    "sparsity_weight": 22,
+    "recovery_weight": 10,
+    "scale": 0.3,
+    "tracking": 0.02,
+    "spacing": 0.48,
+    "time_scale": 1.32,
+    "iterations": 7,
+    "rounds": 2,
+    "activation": 0.00001,
+    "regularization": 0.005
+  },
+  "resampler": {
+    "allow_stationary_steering": true,
+    "shift_duration": 0.5,
+    "parallel_shift": true
+  }
 }

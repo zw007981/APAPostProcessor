@@ -3,6 +3,8 @@
 #include <cmath>
 #include <vector>
 
+#include "../src/core/NMPC/delivery.h"
+#include "../src/core/NMPC/bicycle_model_jerk.h"
 #include "util/maneuver.h"
 #include "util/topology_cleaner.h"
 #include "util/trajectory_point.h"
@@ -262,7 +264,7 @@ TEST(TopologyCleanerTest, FullPipelineClassificationAndReconstruction) {
     maneuvers.push_back(MakeTinyManeuver(0.02, 0.05, 0.5));
     // 段4：正常前进 1m
     maneuvers.push_back(MakeForwardManeuver(5, 1.0, 0.05, 0.06));
-    const std::size_t orig_count = maneuvers.size();
+    ASSERT_EQ(maneuvers.size(), 5u);
     ClassifyAndResetManeuvers(maneuvers, TopologyCleanupConfig{});
     // 段1 应为UNKNOWN
     EXPECT_EQ(maneuvers[1].direction, Direction::UNKNOWN);
@@ -419,3 +421,65 @@ TEST(TopologyCleanerTest, CascadeRemovalOfConsecutiveShortSegments) {
 
 }  // namespace
 }  // namespace apa_post_processor
+
+namespace apa_post_processor {
+// 连续短换挡只允许重接后复验，保留全部时间及单份共享状态。
+TEST(TopologyCleanerTest, NmpcConsecutiveShortReversalsKeepPhysicalTimeline) {
+    const VehicleParams car(4.3, 1.8, 2.7, 0.6, 0.8);
+    const VehicleFootprintModel footprint(car, 233, 2, 2);
+    const ESDFMap map(GridMap(0.1, 200, 100, Position{-5,-5}, {}));
+    NMPCConfig config;
+    config.terminal_position_error_threshold = 1e-4;
+    NmpcSolver::Result solved;
+    solved.converged = true;
+    solved.report.reason = stc_SQP::StopReason::CONVERGED;
+    solved.report.accepted = 1;
+    auto& curve = solved.trajectory;
+    curve.x.reserve(16);
+    curve.u.reserve(15);
+    curve.x.emplace_back(stc_SQP::Vector::Zero(7));
+    std::vector<int> signs;
+    signs.reserve(15);
+    Trajectory reference;
+    reference.reserve(16);
+    TrajectoryPoint first;
+    first.setT(0);
+    reference.push_back(first);
+    const BicycleModelJerk model(car.wheelbase);
+    const auto add = [&](int sign, double dt, double jerk) {
+        signs.push_back(sign);
+        curve.u.emplace_back(Eigen::Vector2d{jerk, 0});
+        stc_SQP::Vector x;
+        model.discretize(curve.x.back(), curve.u.back(), dt, sign, x);
+        curve.x.push_back(x);
+        TrajectoryPoint sample;
+        sample.setT(reference.back().getT() + dt);
+        reference.push_back(sample);
+    };
+    for (int k = 0; k < 4; ++k) {
+        const int sign = k % 2 ? -1 : 1;
+        const double h = k == 0 ? 1 : k == 3 ? 0.5 : 0.2;
+        if (k) {
+            add(0, 0.5, 0);
+        }
+        add(sign, h, sign);
+        add(sign, 2*h, -sign);
+        add(sign, h, sign);
+    }
+    Path request;
+    request.addPoint(Pose{});
+    request.addPoint(Pose{curve.x.back()(0),0,0});
+    const auto selected = nmpc_delivery::Select(
+        {request, car, footprint, map, config}, solved, reference, signs);
+    ASSERT_TRUE(selected.report.at("passed"));
+    EXPECT_FALSE(selected.report.at("reconnection").at("passed"));
+    EXPECT_EQ(selected.report.at("shifts"), 3);
+    EXPECT_EQ(selected.path.numManeuvers(), 4u);
+    EXPECT_EQ(selected.path.size(), 16u);
+    ASSERT_EQ(selected.trajectory.size(), 16u);
+    for (std::size_t i = 0; i < curve.x.size(); ++i) {
+        EXPECT_DOUBLE_EQ(selected.trajectory[i].x, curve.x[i](0));
+        EXPECT_DOUBLE_EQ(selected.trajectory[i].getT(), reference[i].getT());
+    }
+}
+}

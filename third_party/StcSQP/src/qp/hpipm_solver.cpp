@@ -64,6 +64,12 @@ struct HPIPMQPSolver::Impl {
     int ng = 0;
     // 每步软约束维度
     int ns = 0;
+    // 节点有效维度，计入末点。
+    std::vector<int> rows;
+    std::vector<int> slacks;
+    // 行数小于池宽时需压实列主序矩阵。
+    Matrix packed_C;
+    Matrix packed_D;
     // 凝聚后的宏观步数，-1 表示不启用
     int cond_N = -1;
     // 是否启用 Partial Condensing（cond_N > 0 且 cond_N < N）
@@ -112,8 +118,6 @@ struct HPIPMQPSolver::Impl {
     // ====================================================
     // 可复用临时缓冲，在构造期按维度预分配，solve() 中只填值复用
     // ====================================================
-    // 普通约束 D 矩阵备份：按阶段持久化，避免 C API 保存指针时各阶段指向同一块内存
-    std::vector<std::vector<double>> D_backup;
     // 普通约束上界备份（将 +inf 裁剪为大有限数，避免 HPIPM 内部出现非有限值）
     std::vector<std::vector<double>> ug_backup;
     // box 边界备份（将 ±inf 裁剪为大有限数，保证 HPIPM 数值稳定）
@@ -138,12 +142,12 @@ struct HPIPMQPSolver::Impl {
     // ====================================================
     // 跨迭代热启动缓存
     // ====================================================
-    // 上一次求解成功得到的 primal 解；由 setWarmStart() 写入或 solve() 成功后自动更新
+    // 仅显式指定的单次原始变量初值。
     QPSolution warm_start_cache_;
     // 当前缓存是否可用；维度不匹配或求解失败时必须置为 false
     bool has_warm_start_ = false;
-    // 上一次 solve() 的 HPIPM IPM 内部迭代次数
-    int last_iter_ = 0;
+    // 本次调用的实际IPM参数与统计。
+    QPDiagnostics info;
     // 自构造以来所有成功 solve() 的 IPM 内部迭代次数累计值
     int total_iter_ = 0;
     // 清空热启动缓存，避免脏解污染下一次求解
@@ -157,29 +161,26 @@ struct HPIPMQPSolver::Impl {
     // 校验缓存维度是否与当前求解器构造维度一致
     bool isWarmStartCacheValid() const
     {
-        if (!has_warm_start_) {
-            return false;
-        }
         if (static_cast<int>(warm_start_cache_.x.size()) != N + 1
             || static_cast<int>(warm_start_cache_.u.size()) != N) {
             return false;
         }
         for (int k = 0; k <= N; ++k) {
-            if (warm_start_cache_.x[k].size() != nx) {
+            if (warm_start_cache_.x[k].size() != nx || !warm_start_cache_.x[k].allFinite()) {
                 return false;
             }
         }
         for (int k = 0; k < N; ++k) {
-            if (warm_start_cache_.u[k].size() != nu) {
+            if (warm_start_cache_.u[k].size() != nu || !warm_start_cache_.u[k].allFinite()) {
                 return false;
             }
         }
         if (ns > 0) {
-            if (static_cast<int>(warm_start_cache_.s.size()) != N) {
+            if (static_cast<int>(warm_start_cache_.s.size()) != N + (slacks.back() > 0)) {
                 return false;
             }
-            for (int k = 0; k < N; ++k) {
-                if (warm_start_cache_.s[k].size() != ns) {
+            for (int k = 0; k < static_cast<int>(warm_start_cache_.s.size()); ++k) {
+                if (warm_start_cache_.s[k].size() != slacks[k] || !warm_start_cache_.s[k].allFinite()) {
                     return false;
                 }
             }
@@ -196,7 +197,10 @@ struct HPIPMQPSolver::Impl {
             d_ocp_qp_sol_set_u(k, warm_start_cache_.u[k].data(), &qp_sol);
         }
         if (ns > 0) {
-            for (int k = 0; k < N; ++k) {
+            for (int k = 0; k <= N; ++k) {
+                if (slacks[k] == 0) {
+                    continue;
+                }
                 // 本仓库软约束仅用作上界松弛，因此复用 su
                 d_ocp_qp_sol_set_su(k, warm_start_cache_.s[k].data(), &qp_sol);
             }
@@ -226,10 +230,23 @@ HPIPMQPSolver::HPIPMQPSolver(int N, int nx, int nu, int nbx, int nbu, int ng,
     pimpl_->ng = ng;
     pimpl_->ns = ns;
     pimpl_->cond_N = cond_N;
-    // 因此该组合在构造期即回退到无凝聚路径（与 cond_N=N 等价）。
-    // 生产环境中 corridor 约束未启用软约束，此回退不影响性能验收。
+    // 当前凝聚路径不支持软行，有松弛时使用原始OCP维度。
     pimpl_->use_partial_condensing = (cond_N > 0 && cond_N < N && ns == 0);
+}
 
+void HPIPMQPSolver::initialize(const QPData& data)
+{
+    const int N = pimpl_->N, nx = pimpl_->nx, nu = pimpl_->nu;
+    const int nbx = pimpl_->nbx, nbu = pimpl_->nbu, ng = pimpl_->ng;
+    const int ns = pimpl_->ns, cond_N = pimpl_->cond_N;
+    if (!pimpl_->rows.empty()) {
+        pimpl_->clearWarmStartCache();
+    }
+    pimpl_->rows = data.active_rows;
+    pimpl_->slacks.resize(N+1);
+    for (int k = 0; k <= N; ++k) {
+        pimpl_->slacks[k] = data.softAt(k).ns;
+    }
     // 构造原始 OCP QP 维度
     pimpl_->dim_mem = AlignedBuffer(d_ocp_qp_dim_memsize(N));
     d_ocp_qp_dim_create(N, &pimpl_->dim, pimpl_->dim_mem.data());
@@ -243,14 +260,8 @@ HPIPMQPSolver::HPIPMQPSolver(int N, int nx, int nu, int nbx, int nbu, int ng,
     for (int k = 0; k < N; ++k) {
         nbu_arr[k] = nbu;
     }
-    std::vector<int> ng_arr(N + 1, 0);
-    for (int k = 0; k < N; ++k) {
-        ng_arr[k] = ng;
-    }
-    std::vector<int> ns_arr(N + 1, 0);
-    for (int k = 0; k < N; ++k) {
-        ns_arr[k] = ns;
-    }
+    auto& ng_arr = pimpl_->rows;
+    auto& ns_arr = pimpl_->slacks;
     d_ocp_qp_dim_set_all(nx_arr.data(), nu_arr.data(), nbx_arr.data(),
         nbu_arr.data(), ng_arr.data(), ns_arr.data(), &pimpl_->dim);
 
@@ -321,15 +332,9 @@ HPIPMQPSolver::HPIPMQPSolver(int N, int nx, int nu, int nbx, int nbu, int ng,
     }
     // 预分配可复用临时缓冲：按阶段独立存储，防止 HPIPM setter 保存指针导致别名。
     // 构造期直接 resize 到固定长度，solve() 中只通过索引/拷贝写入，避免实时路径动态分配。
-    if (ng > 0 && nu > 0) {
-        pimpl_->D_backup.resize(N);
-        for (auto& buf : pimpl_->D_backup) {
-            buf.resize(ng * nu);
-        }
-    }
     if (ng > 0) {
         pimpl_->lg_mask.assign(ng, 0.0);
-        pimpl_->ug_backup.resize(N);
+        pimpl_->ug_backup.resize(N + 1);
         for (auto& buf : pimpl_->ug_backup) {
             buf.resize(ng);
         }
@@ -396,25 +401,19 @@ void HPIPMQPSolver::setWarmStart(const QPSolution& qp_sol)
             return;
         }
     }
-    if (pimpl_->ns > 0) {
-        if (static_cast<int>(qp_sol.s.size()) != pimpl_->N) {
-            pimpl_->clearWarmStartCache();
-            return;
-        }
-        for (int k = 0; k < pimpl_->N; ++k) {
-            if (qp_sol.s[k].size() != pimpl_->ns) {
-                pimpl_->clearWarmStartCache();
-                return;
-            }
-        }
-    }
+    // 松弛长度在solve端按实际节点布局复核。
     pimpl_->warm_start_cache_ = qp_sol;
     pimpl_->has_warm_start_ = true;
 }
 
+QPDiagnostics HPIPMQPSolver::diagnostics() const
+{
+    return pimpl_->info;
+}
+
 int HPIPMQPSolver::lastIterations() const
 {
-    return pimpl_->last_iter_;
+    return pimpl_->info.iterations;
 }
 
 int HPIPMQPSolver::totalIterations() const
@@ -435,7 +434,7 @@ QPSolverStatus HPIPMQPSolver::mapHpipmStatus(int status) const
     case MAX_ITER:
         return QPSolverStatus::MAX_ITER_REACHED;
     case MIN_STEP:
-        return QPSolverStatus::UNKNOWN_ERROR;
+        return QPSolverStatus::MINIMUM_STEP;
     case NAN_SOL:
         return QPSolverStatus::NAN_IN_SOLUTION;
     case INCONS_EQ:
@@ -447,12 +446,18 @@ QPSolverStatus HPIPMQPSolver::mapHpipmStatus(int status) const
 
 QPSolverStatus HPIPMQPSolver::solve(const QPData& qp_data, QPSolution& qp_sol)
 {
+    // 在输入校验前消费标志，拒绝异维输入也不会污染下一次重试。
+    const bool requested = pimpl_->has_warm_start_;
+    pimpl_->has_warm_start_ = false;
+    pimpl_->info = {};
     // 校验 QPData 维度与求解器构造维度一致
     if (qp_data.N != pimpl_->N || qp_data.nx != pimpl_->nx || qp_data.nu != pimpl_->nu || qp_data.ng_max != pimpl_->ng) {
+        qp_sol = {};
         return QPSolverStatus::INVALID_ARGUMENT;
     }
     // 校验 QPData 内部容器尺寸，防止外部修改 N 或清空 vector 后导致越界访问
     if (!qp_data.hasValidContainerSizes()) {
+        qp_sol = {};
         return QPSolverStatus::INVALID_ARGUMENT;
     }
     const int N = pimpl_->N;
@@ -463,13 +468,23 @@ QPSolverStatus HPIPMQPSolver::solve(const QPData& qp_data, QPSolution& qp_sol)
     const int ng = pimpl_->ng;
     const int ns = pimpl_->ns;
     const bool has_soft = ns > 0;
-    // 软约束维度与存在性校验：防止越界索引或配置被静默忽略
-    if (has_soft) {
-        if (qp_data.soft_config == nullptr || qp_data.soft_config->ns != ns || !soft_constraint_validation::validate(*qp_data.soft_config, ng, ns)) {
-            return QPSolverStatus::INVALID_ARGUMENT;
-        }
-    } else if (qp_data.soft_config != nullptr && !soft_constraint_validation::validate(*qp_data.soft_config, ng, 0)) {
+    if (!soft_constraint_validation::validate(qp_data)) {
+        qp_sol = {};
         return QPSolverStatus::INVALID_ARGUMENT;
+    }
+    bool rebuild = pimpl_->rows != qp_data.active_rows;
+    int max_soft = 0;
+    for (int k = 0; k <= N; ++k) {
+        const int count = qp_data.softAt(k).ns;
+        max_soft = std::max(max_soft, count);
+        rebuild = rebuild || pimpl_->slacks[k] != count;
+    }
+    if (max_soft != ns) {
+        qp_sol = {};
+        return QPSolverStatus::INVALID_ARGUMENT;
+    }
+    if (rebuild) {
+        this->initialize(qp_data);
     }
     // 设置 QP 数据
     for (int k = 0; k < N; ++k) {
@@ -516,78 +531,75 @@ QPSolverStatus HPIPMQPSolver::solve(const QPData& qp_data, QPSolution& qp_sol)
             d_ocp_qp_set_ubu(k, pimpl_->ubu_backup[k].data(), &pimpl_->qp);
         }
     }
-    // 普通约束：C x + D u <= d；下界通过 mask=0 禁用，避免引入人工下界
-    for (int k = 0; k < N; ++k) {
-        if (ng > 0) {
+    // 后端只分配有效行，填充不参加内点求解。列主序矩阵按真实行距压实。
+    for (int k = 0; k <= N; ++k) {
+        const int count = qp_data.active_rows[k];
+        if (!count) {
+            continue;
+        }
+        if (count == ng) {
             d_ocp_qp_set_C(k, const_cast<double*>(qp_data.rawC(k)), &pimpl_->qp);
-            if (nu > 0) {
-                // HPIPM C API 需要非 const double*，而 QPData 只暴露 const 原始指针，
-                // 因此复制到按阶段独立的备份缓冲区（构造期已 resize，此处只写入）。
-                const double* raw_d = qp_data.rawD(k);
-                std::copy(raw_d, raw_d + ng * nu, pimpl_->D_backup[k].begin());
-                d_ocp_qp_set_D(k, pimpl_->D_backup[k].data(), &pimpl_->qp);
+            if (k < N) {
+                d_ocp_qp_set_D(k, const_cast<double*>(qp_data.rawD(k)), &pimpl_->qp);
             }
-            d_ocp_qp_set_lg_mask(k, pimpl_->lg_mask.data(), &pimpl_->qp);
-            // 将 +inf 裁剪为大有限数，保证 HPIPM 数值稳定；Dense 求解器可直接跳过 +inf。
-            const double* raw_ug = qp_data.rawd(k);
-            constexpr double k_inf_replace = 1e12;
-            for (int j = 0; j < ng; ++j) {
-                pimpl_->ug_backup[k][j] =
-                    std::isinf(raw_ug[j]) ? k_inf_replace : raw_ug[j];
+        } else {
+            pimpl_->packed_C = qp_data.C[k].topRows(count);
+            d_ocp_qp_set_C(k, pimpl_->packed_C.data(), &pimpl_->qp);
+            if (k < N) {
+                pimpl_->packed_D = qp_data.D[k].topRows(count);
+                d_ocp_qp_set_D(k, pimpl_->packed_D.data(), &pimpl_->qp);
             }
-            d_ocp_qp_set_ug(k, pimpl_->ug_backup[k].data(), &pimpl_->qp);
         }
-    }
-    // 软约束：idxs 需要转换为 HPIPM 的“全部双边约束”中的全局位置
-    if (has_soft) {
-        for (int j = 0; j < ns; ++j) {
-            // 普通约束在 [lbu, ubu, lbx, ubx, lg, ug] 中的偏移为 nbu + nbx
-            pimpl_->soft_idxs[j] = nbu + nbx + qp_data.soft_config->idxs[j];
+        d_ocp_qp_set_lg_mask(k, pimpl_->lg_mask.data(), &pimpl_->qp);
+        for (int j = 0; j < count; ++j) {
+            pimpl_->ug_backup[k][j] = clip_bound(qp_data.d[k](j));
         }
-        for (int j = 0; j < ns; ++j) {
-            pimpl_->Zl[j] = qp_data.soft_config->Zl(j);
-            pimpl_->Zu[j] = qp_data.soft_config->Zu(j);
-            pimpl_->zl[j] = qp_data.soft_config->zl(j);
-            pimpl_->zu[j] = qp_data.soft_config->zu(j);
+        d_ocp_qp_set_ug(k, pimpl_->ug_backup[k].data(), &pimpl_->qp);
+        const auto& soft = qp_data.softAt(k);
+        if (!soft.ns) {
+            continue;
         }
-        // idxs_rev 为 HPIPM 内部 reverse map：被软化位置填其在 idxs 中的序号，
-        // 未软化位置保持 -1。
+        const int offset = nbx + (k < N ? nbu : 0);
         std::fill(pimpl_->idxs_rev.begin(), pimpl_->idxs_rev.end(), -1);
-        for (int j = 0; j < ns; ++j) {
-            pimpl_->idxs_rev[pimpl_->soft_idxs[j]] = j;
+        for (int j = 0; j < soft.ns; ++j) {
+            const int index = offset + soft.idxs[j];
+            pimpl_->soft_idxs[j] = index;
+            pimpl_->idxs_rev[index] = j;
+            pimpl_->Zl[j] = soft.Zl(j);
+            pimpl_->Zu[j] = soft.Zu(j);
+            pimpl_->zl[j] = soft.zl(j);
+            pimpl_->zu[j] = soft.zu(j);
         }
-        for (int k = 0; k < N; ++k) {
-            d_ocp_qp_set_Zl(k, pimpl_->Zl.data(), &pimpl_->qp);
-            d_ocp_qp_set_Zu(k, pimpl_->Zu.data(), &pimpl_->qp);
-            d_ocp_qp_set_zl(k, pimpl_->zl.data(), &pimpl_->qp);
-            d_ocp_qp_set_zu(k, pimpl_->zu.data(), &pimpl_->qp);
-            d_ocp_qp_set_idxs_rev(k, pimpl_->idxs_rev.data(), &pimpl_->qp);
-            d_ocp_qp_set_idxs(k, pimpl_->soft_idxs.data(), &pimpl_->qp);
-        }
+        d_ocp_qp_set_Zl(k, pimpl_->Zl.data(), &pimpl_->qp);
+        d_ocp_qp_set_Zu(k, pimpl_->Zu.data(), &pimpl_->qp);
+        d_ocp_qp_set_zl(k, pimpl_->zl.data(), &pimpl_->qp);
+        d_ocp_qp_set_zu(k, pimpl_->zu.data(), &pimpl_->qp);
+        d_ocp_qp_set_idxs_rev(k, pimpl_->idxs_rev.data(), &pimpl_->qp);
+        d_ocp_qp_set_idxs(k, pimpl_->soft_idxs.data(), &pimpl_->qp);
     }
     // 设置求解精度与迭代上限，并执行求解
     int iter_max = 1000;
     // HPIPM 内部对极接近 0 的变量仍有约 1e-7 的互补残差，因此 tol 不小于 1e-12
     double tol = std::max(pimpl_->tol, 1e-12);
     int status = 0;
-    // 每次 solve() 都先重置 warm_start 为 0，再根据是否有可用缓存决定是否开启；
-    // 这样可以避免上一次开启的 warm_start 标志遗留到本次无缓存的求解。
-    int warm_start_off = 0;
+    // solver接口会深拷贝参数，直接设置工作区实际使用的副本。
+    auto& arg = pimpl_->use_partial_condensing ? pimpl_->ipm_arg : *pimpl_->ws.arg->ipm_arg;
+    auto& ws = pimpl_->use_partial_condensing ? pimpl_->ipm_ws : *pimpl_->ws.ipm_ws;
+    int mode = requested && pimpl_->isWarmStartCacheValid() ? 1 : 0;
+    d_ocp_qp_ipm_arg_set_warm_start(&mode, &arg);
+    pimpl_->info.warm_start = arg.warm_start;
+    if (mode) {
+        pimpl_->applyWarmStartToQpSol();
+    }
     if (!pimpl_->use_partial_condensing) {
         d_ocp_qp_solver_set_iter_max(&iter_max, &pimpl_->ws);
         d_ocp_qp_solver_set_tol_stat(&tol, &pimpl_->ws);
         d_ocp_qp_solver_set_tol_eq(&tol, &pimpl_->ws);
         d_ocp_qp_solver_set_tol_ineq(&tol, &pimpl_->ws);
         d_ocp_qp_solver_set_tol_comp(&tol, &pimpl_->ws);
-        d_ocp_qp_ipm_arg_set_warm_start(&warm_start_off, pimpl_->arg.ipm_arg);
-        if (pimpl_->isWarmStartCacheValid()) {
-            pimpl_->applyWarmStartToQpSol();
-            int warm_start_on = 1;
-            d_ocp_qp_ipm_arg_set_warm_start(&warm_start_on, pimpl_->arg.ipm_arg);
-        }
         d_ocp_qp_solver_solve(&pimpl_->qp, &pimpl_->qp_sol, &pimpl_->ws);
         d_ocp_qp_solver_get_status(&pimpl_->ws, &status);
-        d_ocp_qp_solver_get_iter(&pimpl_->ws, &pimpl_->last_iter_);
+        d_ocp_qp_solver_get_iter(&pimpl_->ws, &pimpl_->info.iterations);
     } else {
         // Partial Condensing：凝聚 -> 求解凝聚后 QP -> 展开解
         d_ocp_qp_ipm_arg_set_iter_max(&iter_max, &pimpl_->ipm_arg);
@@ -595,29 +607,32 @@ QPSolverStatus HPIPMQPSolver::solve(const QPData& qp_data, QPSolution& qp_sol)
         d_ocp_qp_ipm_arg_set_tol_eq(&tol, &pimpl_->ipm_arg);
         d_ocp_qp_ipm_arg_set_tol_ineq(&tol, &pimpl_->ipm_arg);
         d_ocp_qp_ipm_arg_set_tol_comp(&tol, &pimpl_->ipm_arg);
-        d_ocp_qp_ipm_arg_set_warm_start(&warm_start_off, &pimpl_->ipm_arg);
         d_part_cond_qp_cond(
             &pimpl_->qp, &pimpl_->cond_qp, &pimpl_->cond_arg, &pimpl_->cond_ws);
-        if (pimpl_->isWarmStartCacheValid()) {
-            pimpl_->applyWarmStartToQpSol();
+        if (mode) {
             d_part_cond_qp_cond_sol(&pimpl_->qp, &pimpl_->cond_qp, &pimpl_->qp_sol,
                 &pimpl_->cond_qp_sol, &pimpl_->cond_arg, &pimpl_->cond_ws);
-            int warm_start_on = 1;
-            d_ocp_qp_ipm_arg_set_warm_start(&warm_start_on, &pimpl_->ipm_arg);
         }
         d_ocp_qp_ipm_solve(
             &pimpl_->cond_qp, &pimpl_->cond_qp_sol, &pimpl_->ipm_arg, &pimpl_->ipm_ws);
         d_ocp_qp_ipm_get_status(&pimpl_->ipm_ws, &status);
-        d_ocp_qp_ipm_get_iter(&pimpl_->ipm_ws, &pimpl_->last_iter_);
+        d_ocp_qp_ipm_get_iter(&pimpl_->ipm_ws, &pimpl_->info.iterations);
         if (status == SUCCESS) {
             d_part_cond_qp_expand_sol(&pimpl_->qp, &pimpl_->cond_qp_sol, &pimpl_->qp_sol,
                 &pimpl_->cond_arg, &pimpl_->cond_ws);
         }
     }
+    auto& info = pimpl_->info;
+    info.raw_status = status;
+    d_ocp_qp_ipm_get_max_res_stat(&ws, &info.stationarity);
+    d_ocp_qp_ipm_get_max_res_eq(&ws, &info.equality);
+    d_ocp_qp_ipm_get_max_res_ineq(&ws, &info.inequality);
+    d_ocp_qp_ipm_get_max_res_comp(&ws, &info.complementarity);
     if (status != SUCCESS) {
         // 求解失败时清空热启动缓存：用脏解做下一次热启动可能导致后续迭代被污染
         pimpl_->clearWarmStartCache();
-        return mapHpipmStatus(status);
+        qp_sol = {};
+        return this->mapHpipmStatus(status);
     }
     // 提取解
     qp_sol.resize(N, nx, nu, ns);
@@ -628,14 +643,17 @@ QPSolverStatus HPIPMQPSolver::solve(const QPData& qp_data, QPSolution& qp_sol)
         d_ocp_qp_sol_get_u(k, &pimpl_->qp_sol, qp_sol.u[k].data());
     }
     if (has_soft) {
-        for (int k = 0; k < N; ++k) {
-            d_ocp_qp_sol_get_su(k, &pimpl_->qp_sol, qp_sol.s[k].data());
+        qp_sol.s.resize(N + (pimpl_->slacks.back() > 0));
+        for (int k = 0; k <= N; ++k) {
+            if (k < N || pimpl_->slacks[k]) {
+                qp_sol.s[k].resize(pimpl_->slacks[k]);
+            }
+            if (pimpl_->slacks[k]) {
+                d_ocp_qp_sol_get_su(k, &pimpl_->qp_sol, qp_sol.s[k].data());
+            }
         }
     }
-    // 求解成功：用本次解更新热启动缓存，供下一次 solve() 复用
-    pimpl_->warm_start_cache_ = qp_sol;
-    pimpl_->has_warm_start_ = true;
-    pimpl_->total_iter_ += pimpl_->last_iter_;
+    pimpl_->total_iter_ += pimpl_->info.iterations;
     return QPSolverStatus::SUCCESS;
 }
 } // namespace stc_SQP

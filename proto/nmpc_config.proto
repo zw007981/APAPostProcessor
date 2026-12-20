@@ -66,11 +66,35 @@ message ResamplerConfigProto {
     optional double min_segment_arc_length_for_degradation = 9;
     optional double time_reintegration_epsilon = 10;
     optional double obstacle_density_margin = 11;
+    optional bool allow_stationary_steering = 12;
+    optional double shift_duration = 13;
+    optional bool parallel_shift = 14;
+    optional int32 n_max_pool = 15;
 }
 
 // 静态走廊构建器子配置
 message CorridorBuilderConfigProto {
     optional double soft_margin = 1;
+}
+
+// 固定全部方向段起步，再由七维解的行驶量决定活跃段。
+message PhaseConfigProto {
+    optional bool enabled = 1;
+    optional double length_weight = 2;
+    optional double sparsity_weight = 3;
+    optional double scale = 4;
+    optional double tracking = 5;
+    optional double spacing = 6;
+    optional double time_scale = 7;
+    optional int32 iterations = 8;
+    optional int32 rounds = 9;
+    optional double activation = 10;
+    optional double regularization = 11;
+    optional bool short_angle_seed = 12;
+    optional double margin_floor = 13;
+    optional double jerk_weight_floor = 14;
+    optional double deadband_cap = 15;
+    optional double recovery_weight = 16;
 }
 
 // NMPC 配置详情（含基类通用字段）
@@ -137,4 +161,5 @@ message NMPCConfigProto {
     optional CorridorBuilderConfigProto corridor = 104;
     optional bool use_static_corridor = 105;
     optional double collision_safety_margin = 106;
+    optional PhaseConfigProto phases = 107;
 }

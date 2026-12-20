@@ -17,9 +17,11 @@ class HPIPMQPSolver : public QPSolver {
     QPSolverStatus solve(const QPData& qp_data, QPSolution& qp_sol) override;
     // 设置求解精度
     void setTolerance(double tol) override;
-    // 设置热启动
+    // 读取最近一次调用的原码与残差。
+    QPDiagnostics diagnostics() const override;
+    // 仅为下一次调用提供热启动
     void setWarmStart(const QPSolution& qp_sol) override;
-    // 返回上一次 solve() 的 HPIPM IPM 内部迭代次数；若尚未求解或失败返回 0
+    // 返回上一次 solve() 的 HPIPM IPM 内部迭代次数；未进入后端时返回0
     int lastIterations() const;
     // 返回自构造以来所有成功 solve() 的 IPM 内部迭代次数累计值
     int totalIterations() const;
@@ -27,6 +29,8 @@ class HPIPMQPSolver : public QPSolver {
     int slackDim() const override;
 
    protected:
+    // 按各节点有效一般行和松弛数创建后端工作区。
+    void initialize(const QPData& data);
     // 将 HPIPM 内部返回的整数状态码映射为本项目统一的 QPSolverStatus
     QPSolverStatus mapHpipmStatus(int status) const;
 

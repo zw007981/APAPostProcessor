@@ -4,6 +4,16 @@
 #include "core/types.h"
 
 namespace stc_SQP {
+// 参数引用只在一次求值期间有效。
+struct CostContext {
+    // 本步真实时长，末点为零。
+    double dt;
+    // 本节点显式参数，允许为空。
+    const Vector& p;
+    // 末点不参与过程求积。
+    bool terminal;
+};
+
 // 代价项纯虚接口：SQP 引擎通过该接口统一访问各类代价
 // 每个代价项负责在给定 (x, u) 处计算标量代价、一阶梯度以及二阶 Hessian。
 class CostTerm {
@@ -24,6 +34,13 @@ public:
         evaluate(x, u, cost);
         gradient(x, u, q, r);
         hessian(x, u, Q, R, S);
+    }
+    // 组合求值统一提供步长及参数，旧代价继续按节点计费。
+    virtual void evaluateStage(const CostContext& context, const Vector& x, const Vector& u,
+        double& cost, Vector& q, Vector& r, Matrix& Q, Matrix& R, Matrix& S) const
+    {
+        (void)context;
+        this->evaluateGradientAndHessian(x, u, cost, q, r, Q, R, S);
     }
     // 创建独立副本，供多线程并行 assembleQP/assembleCost 使用。
     // 含非拥有引用（如 EsdfMapInterface）的代价只需拷贝引用本身，

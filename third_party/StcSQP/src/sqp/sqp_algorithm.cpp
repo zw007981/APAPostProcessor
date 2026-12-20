@@ -10,6 +10,7 @@
 #endif
 
 #include "../util/constants.h"
+#include "../strategies/strategy_common.hpp"
 
 namespace {
 // 获取第 segment 第 step_in_segment 步的显式参数 p；若 stage_params 为空则返回空向量。
@@ -37,12 +38,20 @@ void SQPSolver::setExternalQPData(std::unique_ptr<QPData> qp_data) {
 }
 
 std::unique_ptr<QPData> SQPSolver::takeQPData() {
+    // 输入校验阶段即退出时，借来的池尚未转交给装配器。
+    if (external_qp_data_) {
+        return std::move(external_qp_data_);
+    }
     return std::move(qp_data_);
 }
 
 bool SQPSolver::solve(const MultiStageOCP& ocp,
     const Trajectory& initial_guess, Trajectory& solution)
 {
+    // 支持初值和输出引用同一轨迹。先保存输入再清除旧结果。
+    current_traj_ = initial_guess;
+    solution = {};
+    report_ = {};
     ocp_ = &ocp;
     iter_count_ = 0;
     rti_downgraded_ = false;
@@ -53,7 +62,7 @@ bool SQPSolver::solve(const MultiStageOCP& ocp,
     thread_constraint_clones_.clear();
 
     std::string reason;
-    if (!validateProblem(ocp, initial_guess, &reason)) {
+    if (!this->validateProblem(ocp, current_traj_, &reason)) {
         LOG_ERROR("Problem validation failed: ", reason);
         return false;
     }
@@ -73,7 +82,7 @@ bool SQPSolver::solve(const MultiStageOCP& ocp,
     const int nx = ocp.nx();
     const int nu = ocp.nu();
     rti_mode_active_ = use_rti_this_solve;
-    current_traj_ = initial_guess;
+    trial_.resize(N, nx, nu);
     delta_traj_.resize(N, nx, nu);
     cost_q_.resize(nx);
     cost_r_.resize(nu);
@@ -84,14 +93,13 @@ bool SQPSolver::solve(const MultiStageOCP& ocp,
     lin_A_.resize(nx, nx);
     lin_B_.resize(nx, nu);
 
-    // 计算普通约束维度上限
-    int ng_max = 0;
-    for (const auto& segment : ocp.segments()) {
-        int ng_seg = 0;
-        for (const auto& constraint : segment.constraints) {
-            ng_seg += constraint ? constraint->ng() : 0;
-        }
-        ng_max = std::max(ng_max, ng_seg);
+    const int ng_max = strategy_internal::computeOcpNgMax(ocp);
+    bounds_ = ocp.bounds();
+    const auto& fixed = current_traj_.x.front();
+    if ((fixed.array() < bounds_[0].x_min.array()).any() ||
+        (fixed.array() > bounds_[0].x_max.array()).any()) {
+        LOG_ERROR("Fixed initial state violates node bounds");
+        return false;
     }
 
     // 若外部已注入 QPData 且维度匹配，则复用；否则内部新建。
@@ -115,16 +123,89 @@ bool SQPSolver::solve(const MultiStageOCP& ocp,
     zero_u_.resize(nu);
     zero_u_.setZero();
 
-    // 若底层 QP 求解器支持软约束且用户已配置，则把软约束配置透传给 QPData。
-    // HPIPM 求解器在 solve() 内会校验 ns、idxs 与 ng_max 的合法性。
-    if (qp_slack_dim > 0 &&
-        options_.soft_constraint_config.ns == qp_slack_dim) {
-        qp_data_->soft_config = std::make_unique<SoftConstraintConfig>(
-            options_.soft_constraint_config);
+    // 复用数值池时始终重新绑定节点布局，不能继承前次软行。
+    qp_data_->soft_config.reset();
+    qp_data_->node_soft.clear();
+    qp_data_->node_soft.resize(N + 1);
+    const auto& legacy = options_.soft_constraint_config;
+    if (const auto error = soft_constraint_validation::validationError(legacy, ng_max);
+        !error.empty()) {
+        LOG_ERROR("Invalid legacy slack configuration: ", error,
+            ", ns=", legacy.ns, ", ng_max=", ng_max);
+        return false;
+    }
+    auto bind = [&](int k, const auto& constraints, const auto& soft) {
+        int rows = 0;
+        for (const auto& item : constraints) {
+            rows += item->ng();
+        }
+        qp_data_->active_rows[k] = rows;
+        auto& cfg = qp_data_->node_soft[k];
+        if (legacy.ns > 0) {
+            if (!soft.empty()) {
+                LOG_ERROR("Slack binding failed at ", k == N ? "terminal" : "running",
+                    " node=", k, ": cannot mix legacy and node slack declarations",
+                    ", legacy_ns=", legacy.ns, ", node_ns=", soft.size());
+                return false;
+            }
+            if (k < N) {
+                // 全局合法的行号仍可能落在短段的填充区。
+                for (int row : legacy.idxs) {
+                    if (row >= rows) {
+                        LOG_ERROR("Slack binding failed at running node=", k,
+                            ": inactive legacy row=", row, ", active_rows=", rows);
+                        return false;
+                    }
+                }
+                cfg = legacy;
+            }
+            return true;
+        }
+        cfg.ns = static_cast<int>(soft.size());
+        cfg.Zl.setZero(cfg.ns);
+        cfg.zl.setZero(cfg.ns);
+        cfg.Zu.resize(cfg.ns);
+        cfg.zu.resize(cfg.ns);
+        cfg.idxs.reserve(cfg.ns);
+        for (int i = 0; i < cfg.ns; ++i) {
+            cfg.idxs.push_back(soft[i].row);
+            const double scale = k < N && soft[i].integrate ? steps_[k].dt : 1.0;
+            cfg.Zu(i) = scale * soft[i].quadratic;
+            cfg.zu(i) = scale * soft[i].linear;
+        }
+        return true;
+    };
+    steps_.clear();
+    steps_.reserve(N);
+    int node = 0, segment_index = 0;
+    for (const auto& segment : ocp.segments()) {
+        for (int i = 0; i < segment.N; ++i) {
+            steps_.push_back({segment_index, i, node, segment.stepSize(i)});
+            if (!bind(node++, segment.constraints, segment.soft_rows)) {
+                return false;
+            }
+        }
+        ++segment_index;
+    }
+    qp_data_->active_rows[N] = 0;
+    if (ocp.terminal && !bind(N, ocp.terminal->constraints, ocp.terminal->soft_rows)) {
+        return false;
+    }
+    if (!soft_constraint_validation::validate(*qp_data_)) {
+        LOG_ERROR("Invalid node slack configuration");
+        return false;
     }
 
     // 注意：每线程 clone 副本在 solve 入口基于当前约束/代价生成；若上层在两次 solve 之间
     //      更新了约束参数，下一次 solve 会重新 clone，保证参数不陈旧。
+    soft_index_.resize(N + 1);
+    for (int k = 0; k <= N; ++k) {
+        const auto& config = qp_data_->softAt(k);
+        soft_index_[k].assign(qp_data_->active_rows[k], -1);
+        for (int j = 0; j < config.ns; ++j) {
+            soft_index_[k][config.idxs[j]] = j;
+        }
+    }
     const bool use_omp_this_solve = [this, N]() {
 #ifdef _OPENMP
         return options_.use_omp && N >= options_.omp_parallel_threshold;
@@ -146,6 +227,8 @@ bool SQPSolver::solve(const MultiStageOCP& ocp,
             thread_cost_clones_[t].resize(num_segments);
             for (int seg_idx = 0; seg_idx < num_segments; ++seg_idx) {
                 const auto& segment = ocp.segments()[seg_idx];
+                thread_constraint_clones_[t][seg_idx].reserve(segment.constraints.size());
+                thread_cost_clones_[t][seg_idx].reset();
                 for (const auto& constraint : segment.constraints) {
                     if (constraint) {
                         thread_constraint_clones_[t][seg_idx].push_back(constraint->clone());
@@ -161,34 +244,30 @@ bool SQPSolver::solve(const MultiStageOCP& ocp,
         thread_cost_clones_.clear();
     }
 
-    if (use_rti_this_solve) {
-        // RTI 模式：仅执行一次线性化 + QP + 更新；收敛判断不适用
-        iter_count_ = 0;
-        if (!iterate()) {
-            LOG_ERROR("RTI single iteration failed");
-            return false;
-        }
-        converged_ = true; // RTI 语义：单步 QP 成功即视为完成
-        solution = current_traj_;
-        return true;
-    }
-
-    // Full SQP 模式：迭代至收敛或 max_iter。
-    // 未收敛时仍把 current_traj_ 作为 last iterate 写入 solution 并返回 false。
-
-    for (iter_count_ = 0; iter_count_ < options_.max_iter; ++iter_count_) {
-        if (!iterate()) {
-            LOG_ERROR("SQP iteration failed at iteration ", iter_count_);
-            return false;
-        }
-        if (checkConvergence()) {
-            converged_ = true;
+    const int limit = rti_mode_active_ ? 1 : options_.max_iter;
+    report_.iterations.reserve(limit);
+    for (iter_count_ = 0; iter_count_ < limit; ++iter_count_) {
+        report_.iterations.emplace_back();
+        report_.reason = StopReason::NUMERICAL_ERROR;
+        if (!this->iterate()) {
             break;
         }
+        report_.accepted = iter_count_ + 1;
+        if (rti_mode_active_) {
+            report_.reason = StopReason::RTI_COMPLETED;
+            break;
+        }
+        if (this->checkConvergence(report_.iterations.back())) {
+            converged_ = true;
+            report_.reason = StopReason::CONVERGED;
+            break;
+        }
+        report_.reason = StopReason::ITERATION_LIMIT;
     }
-
-    solution = current_traj_;
-    return converged_;
+    if (report_.accepted > 0) {
+        solution = current_traj_;
+    }
+    return converged_ || report_.reason == StopReason::RTI_COMPLETED;
 }
 
 bool SQPSolver::validateProblem(const MultiStageOCP& ocp,
@@ -289,29 +368,17 @@ bool SQPSolver::iterate()
         return false;
     }
     qp_data_->reset();
-    if (!linearize()) {
+    auto& record = report_.iterations.back();
+    if (iter_count_ > 0) {
+        record.before = report_.iterations[iter_count_ - 1].after;
+    } else if (!this->evaluateResiduals(current_traj_, false, record.before)) {
         return false;
     }
-    if (!assembleQP()) {
+    record.after = record.before;
+    if (!this->linearize() || !this->assembleQP() || !this->solveQP()) {
         return false;
     }
-    // 求解 QP：只有返回 SUCCESS 时 delta_traj_ 才有效
-    if (!solveQP()) {
-        // 失败兜底：delta_traj_ 不可用，禁止应用到 current_traj_
-        return false;
-    }
-    double alpha = 1.0;
-    if (options_.use_line_search) {
-        if (!lineSearch(alpha)) {
-            return false;
-        }
-    }
-    // 使用流形更新保证 theta 不越界；retract 失败则该次迭代失败
-    if (!applyRetraction(*ocp_, current_traj_, alpha, delta_traj_, current_traj_)) {
-        LOG_ERROR("iterate retract application failed, refusing to update current_traj_");
-        return false;
-    }
-    return true;
+    return this->acceptStep(record);
 }
 
 bool SQPSolver::linearize()
@@ -323,33 +390,7 @@ bool SQPSolver::linearize()
     const int nx = qp_data_->nx;
     const int nu = qp_data_->nu;
 
-    // 构建扁平化的步描述符，便于后续按 global_k 直接并行分发
-    struct LinearizeStep {
-        int segment_idx = 0;
-        int step_in_segment = 0;
-        int global_k = 0;
-        double dt = 0.0;
-    };
-    std::vector<LinearizeStep> steps;
-    steps.reserve(N);
-    int global_k = 0;
-    for (int seg_idx = 0; seg_idx < static_cast<int>(ocp_->segments().size()); ++seg_idx) {
-        const auto& segment = ocp_->segments()[seg_idx];
-        if (!segment.dynamics) {
-            LOG_ERROR("linearize found null dynamics at segment", seg_idx);
-            return false;
-        }
-        for (int i = 0; i < segment.N; ++i) {
-            const double dt = segment.stepSize(i);
-            if (!std::isfinite(dt) || dt <= 0.0) {
-                LOG_ERROR("linearize encountered invalid timestep dt=", dt, " at global_k=", global_k);
-                return false;
-            }
-            steps.push_back({ seg_idx, i, global_k, dt });
-            ++global_k;
-        }
-    }
-
+    const auto& steps = steps_;
     const bool use_omp = [this, N]() {
 #ifdef _OPENMP
         return options_.use_omp && N >= options_.omp_parallel_threshold;
@@ -467,7 +508,11 @@ bool SQPSolver::linearizeStep(int segment_idx, int step_in_segment, int global_k
         }
         qp_data_->A[global_k] = local_A;
         qp_data_->B[global_k] = local_B;
-        qp_data_->b[global_k] = local_x_next - current_traj_.x[global_k + 1];
+        const auto defect = segment.dynamics->difference(local_x_next, current_traj_.x[global_k + 1]);
+        if (defect.size() != nx || !defect.allFinite()) {
+            return false;
+        }
+        qp_data_->b[global_k] = defect;
 
         // 2) 一般约束线性化（delta 语义：g + Cx*dx + Cu*du <= 0，即 Cx*dx + Cu*du <= -g）
         const Vector& p = getStageParameter(segment, step_in_segment);
@@ -518,23 +563,7 @@ bool SQPSolver::assembleQP()
     }
     const int N = qp_data_->N;
 
-    // 构建扁平化的步描述符，便于后续按 global_k 直接并行分发
-    struct AssembleStep {
-        int segment_idx = 0;
-        int step_in_segment = 0;
-        int global_k = 0;
-    };
-    std::vector<AssembleStep> steps;
-    steps.reserve(N);
-    int global_k = 0;
-    for (int seg_idx = 0; seg_idx < static_cast<int>(ocp_->segments().size()); ++seg_idx) {
-        const auto& segment = ocp_->segments()[seg_idx];
-        for (int i = 0; i < segment.N; ++i) {
-            steps.push_back({ seg_idx, i, global_k });
-            ++global_k;
-        }
-    }
-
+    const auto& steps = steps_;
     const bool use_omp = [this, N]() {
 #ifdef _OPENMP
         return options_.use_omp && N >= options_.omp_parallel_threshold;
@@ -550,7 +579,7 @@ bool SQPSolver::assembleQP()
             const auto& segment = ocp_->segments()[step.segment_idx];
             const Vector& x = current_traj_.x[step.global_k];
             const Vector& u = current_traj_.u[step.global_k];
-            if (!assembleCost(step.global_k, segment, x, u)) {
+            if (!assembleCost(step.global_k, segment.cost, x, u)) {
                 return false;
             }
             assembleBounds(step.global_k, segment, x, u);
@@ -592,9 +621,12 @@ bool SQPSolver::assembleQP()
                 const Vector& x = current_traj_.x[step.global_k];
                 const Vector& u = current_traj_.u[step.global_k];
                 try {
-                    if (local_cost == nullptr ||
-                        !assembleCostImpl(step.global_k, *local_cost, x, u, local_q, local_r,
-                            local_Q, local_R, local_S)) {
+                    const auto& declared = ocp_->segments()[step.segment_idx].cost;
+                    const bool ok = declared ?
+                        local_cost && assembleCostImpl(step.global_k, *local_cost, x, u, local_q,
+                            local_r, local_Q, local_R, local_S) :
+                        assembleCost(step.global_k, declared, x, u);
+                    if (!ok) {
                         has_error = true;
                         fail_global_k = std::min(fail_global_k, step.global_k);
                     }
@@ -618,37 +650,29 @@ bool SQPSolver::assembleQP()
         }
     }
 
-    // 段间边界状态的 box bound 取相邻段交集，避免 QP 只吃到后一段 bound
-    // 而 checkConvergence() 同时检查两段 bound 导致无法收敛。
-    int boundary_k = 0;
-    const size_t num_segments = ocp_->segments().size();
-    for (size_t seg_idx = 1; seg_idx < num_segments; ++seg_idx) {
-        boundary_k += ocp_->segments()[seg_idx - 1].N;
-        const auto& prev = ocp_->segments()[seg_idx - 1];
-        const auto& next = ocp_->segments()[seg_idx];
-        const Vector& x = current_traj_.x[boundary_k];
-        qp_data_->lbx[boundary_k] = prev.x_min.cwiseMax(next.x_min) - x;
-        qp_data_->ubx[boundary_k] = prev.x_max.cwiseMin(next.x_max) - x;
-        for (int i = 0; i < qp_data_->nx; ++i) {
-            if (qp_data_->lbx[boundary_k](i) > qp_data_->ubx[boundary_k](i)) {
-                LOG_ERROR("inter-segment boundary state at dim", boundary_k, " has no intersection of adjacent segment box bounds: lower=", qp_data_->lbx[boundary_k](i),
-                    " upper=", qp_data_->ubx[boundary_k](i));
-                return false;
-            }
-        }
-    }
-
-    // 终端 stage（k=N）的代价与边界
-    // 后续里程碑应引入 terminal cost 契约，避免终端状态项依赖人为零控制。
-    const auto& last_segment = ocp_->segments().back();
+    // 末点独立装配一次。显式末点不提供虚拟控制。
+    const auto& terminal = ocp_->terminal;
+    const auto& last = ocp_->segments().back();
     const Vector& xN = current_traj_.x[N];
-    if (!assembleCost(N, last_segment, xN, zero_u_)) {
+    if (!assembleCost(N, terminal ? terminal->cost : last.cost, xN,
+                      terminal ? empty_u_ : zero_u_)) {
         return false;
     }
-    assembleBounds(N, last_segment, xN, zero_u_);
-    // 终端无控制边界，delta_u_N 不存在
-    qp_data_->lbx[N] = last_segment.x_min - xN;
-    qp_data_->ubx[N] = last_segment.x_max - xN;
+    assembleBounds(N, last, xN, empty_u_);
+    if (terminal) {
+        int offset = 0;
+        for (const auto& item : terminal->constraints) {
+            Vector g;
+            Matrix C, D;
+            if (!evaluateConstraintLinearization(*item, xN, empty_u_, terminal->p, N,
+                                                 false, g, C, D)) {
+                return false;
+            }
+            qp_data_->C[N].middleRows(offset, item->ng()) = C;
+            qp_data_->d[N].segment(offset, item->ng()) = -g;
+            offset += item->ng();
+        }
+    }
 
     // 初始 delta_x0 必须为零
     qp_data_->lbx[0].setZero();
@@ -657,16 +681,24 @@ bool SQPSolver::assembleQP()
     return true;
 }
 
-bool SQPSolver::assembleCost(int global_k, const StageSegment& segment,
+CostContext SQPSolver::costContext(int k) const
+{
+    if (k == qp_data_->N) {
+        return {0.0, ocp_->terminal ? ocp_->terminal->p : empty_u_, true};
+    }
+    const auto& step = steps_[k];
+    const auto& segment = ocp_->segments()[step.segment_idx];
+    return {step.dt, getStageParameter(segment, step.step_in_segment), false};
+}
+
+bool SQPSolver::assembleCost(int global_k, const std::shared_ptr<CostTerm>& cost,
     const Vector& x, const Vector& u)
 {
-    if (segment.cost) {
-        return assembleCostImpl(global_k, *segment.cost, x, u, cost_q_, cost_r_,
+    if (cost) {
+        return assembleCostImpl(global_k, *cost, x, u, cost_q_, cost_r_,
             cost_Q_, cost_R_, cost_S_);
     }
     // 无代价时施加小正则化，保持 QP 良态；与 segment.cost == nullptr 语义一致。
-    const int nx = qp_data_->nx;
-    const int nu = qp_data_->nu;
     const bool is_terminal = (global_k == qp_data_->N);
     qp_data_->q[global_k].setZero();
     qp_data_->Q[global_k].setIdentity();
@@ -685,7 +717,7 @@ bool SQPSolver::assembleCostImpl(int global_k, const CostTerm& cost_term,
     Matrix& cost_R, Matrix& cost_S)
 {
     const int nx = qp_data_->nx;
-    const int nu = qp_data_->nu;
+    const int nu = static_cast<int>(u.size());
     const bool is_terminal = (global_k == qp_data_->N);
 
     // 对根代价项调用组合求值接口，消除分别调用 gradient/hessian 造成的重复 ESDF 查询。
@@ -704,7 +736,7 @@ bool SQPSolver::assembleCostImpl(int global_k, const CostTerm& cost_term,
     Matrix term_R(nu, nu);
     Matrix term_S(nu, nx);
     try {
-        cost_term.evaluateGradientAndHessian(x, u, term_cost, term_q, term_r,
+        cost_term.evaluateStage(costContext(global_k), x, u, term_cost, term_q, term_r,
             term_Q, term_R, term_S);
     } catch (const std::exception& e) {
         LOG_ERROR("assembleCost cost callback threw exception at step ", global_k, ": ", e.what());
@@ -718,7 +750,7 @@ bool SQPSolver::assembleCostImpl(int global_k, const CostTerm& cost_term,
         LOG_ERROR("assembleCost received invalid dimension output at step ", global_k);
         return false;
     }
-    if (!term_q.allFinite() || !term_Q.allFinite() ||
+    if (!std::isfinite(term_cost) || !term_q.allFinite() || !term_Q.allFinite() ||
         (!is_terminal &&
             (!term_r.allFinite() || !term_R.allFinite() ||
                 !term_S.allFinite()))) {
@@ -752,14 +784,15 @@ bool SQPSolver::assembleCostImpl(int global_k, const CostTerm& cost_term,
     return true;
 }
 
-void SQPSolver::assembleBounds(int global_k, const StageSegment& segment,
+void SQPSolver::assembleBounds(int global_k, const StageSegment&,
     const Vector& x, const Vector& u)
 {
-    qp_data_->lbx[global_k] = segment.x_min - x;
-    qp_data_->ubx[global_k] = segment.x_max - x;
+    const auto& box = bounds_[global_k];
+    qp_data_->lbx[global_k] = box.x_min - x;
+    qp_data_->ubx[global_k] = box.x_max - x;
     if (global_k < qp_data_->N) {
-        qp_data_->lbu[global_k] = segment.u_min - u;
-        qp_data_->ubu[global_k] = segment.u_max - u;
+        qp_data_->lbu[global_k] = box.u_min - u;
+        qp_data_->ubu[global_k] = box.u_max - u;
     }
 }
 
@@ -798,7 +831,7 @@ bool SQPSolver::evaluateConstraintLinearization(const Constraint& constraint, co
         return false;
     }
     const int nx = qp_data_->nx;
-    const int nu = qp_data_->nu;
+    const int nu = u.size();
     const int ng = constraint.ng();
     if (g.size() != ng || Cx.rows() != ng || Cx.cols() != nx || Cu.rows() != ng
         || Cu.cols() != nu) {
@@ -826,8 +859,13 @@ bool SQPSolver::solveQP()
     if (!rti_mode_active_ && options_.use_qp_warm_start && iter_count_ > 0) {
         qp_solver_->setWarmStart(qp_solution_);
     }
-    const QPSolverStatus status = qp_solver_->solve(*qp_data_, qp_solution_);
+    auto& record = report_.iterations.back();
+    record.attempted = true;
+    const auto status = qp_solver_->solve(*qp_data_, qp_solution_);
+    record.status = status;
+    record.backend = qp_solver_->diagnostics();
     if (status != QPSolverStatus::SUCCESS) {
+        report_.reason = StopReason::QP_FAILURE;
         LOG_WARN("QP solve failed with status code:", static_cast<int>(status),
             "; delta_traj_ is not available, do not apply");
         return false;
@@ -858,321 +896,20 @@ bool SQPSolver::solveQP()
     // 仅当求解成功且解合法时才将方向复制到 delta_traj_
     for (int k = 0; k <= N; ++k) {
         delta_traj_.x[k] = qp_solution_.x[k];
+        record.direction = std::max(record.direction, delta_traj_.x[k].lpNorm<Eigen::Infinity>());
     }
     for (int k = 0; k < N; ++k) {
         delta_traj_.u[k] = qp_solution_.u[k];
+        record.direction = std::max(record.direction, delta_traj_.u[k].lpNorm<Eigen::Infinity>());
     }
-    return true;
-}
-
-double SQPSolver::computeConstraintViolation(const Trajectory& traj) const
-{
-    double violation = 0.0;
-    int global_k = 0;
-    for (const auto& segment : ocp_->segments()) {
-        for (int i = 0; i < segment.N; ++i) {
-            const Vector& x = traj.x[global_k];
-            const Vector& u = traj.u[global_k];
-            // 一般约束正部
-            const Vector& p_viol = getStageParameter(segment, i);
-            for (const auto& constraint : segment.constraints) {
-                if (!constraint ||
-                    !evaluateConstraintValue(*constraint, x, u, p_viol, global_k,
-                        /*in_parallel=*/false, mutable_g_)) {
-                    return std::numeric_limits<double>::infinity();
-                }
-                violation += mutable_g_.cwiseMax(0.0).sum();
-            }
-            // box bound 正部
-            violation += (segment.x_min - x).cwiseMax(0.0).sum();
-            violation += (x - segment.x_max).cwiseMax(0.0).sum();
-            violation += (segment.u_min - u).cwiseMax(0.0).sum();
-            violation += (u - segment.u_max).cwiseMax(0.0).sum();
-            ++global_k;
-        }
-        // 当前 segment 的末端状态 box bound
-        const Vector& xN = traj.x[global_k];
-        violation += (segment.x_min - xN).cwiseMax(0.0).sum();
-        violation += (xN - segment.x_max).cwiseMax(0.0).sum();
-    }
-    return violation;
-}
-
-double SQPSolver::computeMerit(const Trajectory& traj) const
-{
-    double cost_sum = 0.0;
-    int global_k = 0;
-    for (const auto& segment : ocp_->segments()) {
-        if (!segment.cost) {
-            continue;
-        }
-        for (int i = 0; i < segment.N; ++i) {
-            double stage_cost = 0.0;
-            try {
-                segment.cost->evaluate(traj.x[global_k], traj.u[global_k], stage_cost);
-            } catch (const std::exception& e) {
-                LOG_ERROR("computeMerit at step", global_k, " cost callback threw exception: ", e.what());
-                return std::numeric_limits<double>::infinity();
-            }
-            if (!std::isfinite(stage_cost)) {
-                LOG_ERROR("computeMerit at step ", global_k, " received non-finite cost");
-                return std::numeric_limits<double>::infinity();
-            }
-            cost_sum += stage_cost;
-            ++global_k;
-        }
-    }
-    // 终端代价
-    if (!ocp_->segments().empty()) {
-        const auto& last_segment = ocp_->segments().back();
-        if (!last_segment.cost) {
-            return cost_sum + options_.merit_penalty * computeConstraintViolation(traj);
-        }
-        double terminal_cost = 0.0;
-        try {
-            last_segment.cost->evaluate(traj.x[global_k], zero_u_, terminal_cost);
-        } catch (const std::exception& e) {
-            LOG_ERROR("computeMerit terminal cost callback threw exception:", e.what());
-            return std::numeric_limits<double>::infinity();
-        }
-        if (!std::isfinite(terminal_cost)) {
-            LOG_ERROR("computeMerit received non-finite terminal cost");
-            return std::numeric_limits<double>::infinity();
-        }
-        cost_sum += terminal_cost;
-    }
-    return cost_sum + options_.merit_penalty * computeConstraintViolation(traj);
-}
-
-double SQPSolver::computeDirectionalDerivative() const
-{
-    const int N = qp_data_->N;
-    double deriv = 0.0;
-    for (int k = 0; k <= N; ++k) {
-        deriv += qp_data_->q[k].dot(delta_traj_.x[k]);
-    }
-    for (int k = 0; k < N; ++k) {
-        deriv += qp_data_->r[k].dot(delta_traj_.u[k]);
-    }
-    // l1 merit function 的约束项方向导数近似：QP 预测 violation 降为 0，
-    // 因此贡献为 -penalty * violation。
-    deriv -= options_.merit_penalty * computeConstraintViolation(current_traj_);
-    return deriv;
-}
-
-bool SQPSolver::lineSearch(double& alpha)
-{
-    const double phi0 = computeMerit(current_traj_);
-    if (!std::isfinite(phi0)) {
-        LOG_ERROR("line search initial merit non-finite, refusing to apply delta");
-        return false;
-    }
-
-    double dir_deriv = computeDirectionalDerivative();
-
-    // 计算当前 QP 步的最大绝对值。
-    const int N = qp_data_->N;
-    double max_delta = 0.0;
-    for (int k = 0; k <= N; ++k) {
-        max_delta = std::max(max_delta, delta_traj_.x[k].cwiseAbs().maxCoeff());
-    }
-    for (int k = 0; k < N; ++k) {
-        max_delta = std::max(max_delta, delta_traj_.u[k].cwiseAbs().maxCoeff());
-    }
-
-    // 若 QP 步已低于 stationarity_tol 且 merit 有限，说明已到达/接近最优点。
-    // 此时直接接受单位步长（只要 merit 未显著恶化），避免在 LQR 等一次迭代即达
-    // 精确最优的问题中，因 Armijo 数值噪声拒绝有效步。
-    if (max_delta < options_.stationarity_tol && std::isfinite(phi0)) {
-        Trajectory trial;
-        trial.resize(N, qp_data_->nx, qp_data_->nu);
-        if (applyRetraction(*ocp_, current_traj_, 1.0, delta_traj_, trial)) {
-            const double phi1 = computeMerit(trial);
-            const double tol = std::max(1.0, std::abs(phi0)) * options_.stationarity_tol;
-            if (std::isfinite(phi1) && phi1 <= phi0 + tol) {
-                alpha = 1.0;
-                return true;
-            }
-        }
-    }
-
-    // 若 QP 方向导数为正，说明当前方向不是严格的 merit 下降方向。
-    // Full SQP 直接拒绝该迭代；RTI 作为单步 QP 无法重新线性化，启用保守策略：
-    // 用一个极小的负导数继续尝试 Armijo 回退，若仍失败则退回到"merit 不恶化"兜底。
-    // 导数等于 0 时保留 0（常见于 delta=0 的平稳点），此时 alpha=1 的 merit 不变，
-    // Armijo 条件退化为 phi_alpha <= phi0，应被接受。
-    if (dir_deriv > 0.0) {
-        if (!rti_mode_active_) {
-            LOG_ERROR("Full SQP mode: QP directional derivative positive, not a descent direction, refusing to apply delta");
+    for (const auto& slack : qp_solution_.s) {
+        if (!slack.allFinite()) {
             return false;
         }
-        LOG_WARN("RTI mode: QP directional derivative positive, enabling conservative fallback strategy");
-        dir_deriv = -1e-6;
-    }
-
-    Trajectory trial;
-    trial.resize(qp_data_->N, qp_data_->nx, qp_data_->nu);
-
-    alpha = 1.0;
-    const double c = options_.line_search_c;
-    const double rho = options_.line_search_rho;
-    const double alpha_min = options_.line_search_alpha_min;
-    constexpr int max_backtracks = 20;
-
-    for (int iter = 0; iter < max_backtracks; ++iter) {
-        if (!applyRetraction(*ocp_, current_traj_, alpha, delta_traj_, trial)) {
-            LOG_ERROR("line search at backtrack step ", iter, " retract application failed");
-            return false;
-        }
-        const double phi_alpha = computeMerit(trial);
-        // Armijo 条件；同时拒绝非有限 merit
-        if (std::isfinite(phi_alpha) && phi_alpha <= phi0 + c * alpha * dir_deriv) {
-            return true;
-        }
-        alpha *= rho;
-        if (alpha < alpha_min) {
-            alpha = alpha_min;
-            if (!applyRetraction(*ocp_, current_traj_, alpha, delta_traj_, trial)) {
-                LOG_ERROR("line search retract application failed at minimum step size");
-                return false;
-            }
-            const double phi_min = computeMerit(trial);
-            if (std::isfinite(phi_min) && phi_min <= phi0 + c * alpha * dir_deriv) {
-                return true;
-            }
-            // RTI 模式安全兜底：最小步长仍不满足 Armijo 时，
-            // 至少要求 trial merit 有限且不恶化（phi_min <= phi0），否则同样拒绝。
-            if (rti_mode_active_ && std::isfinite(phi_min) && phi_min <= phi0 + 1e-12) {
-                LOG_WARN("RTI mode: minimum step size does not satisfy Armijo but merit did not worsen, applying alpha_min=", alpha);
-                return true;
-            }
-            LOG_ERROR("line search backtracked to minimum step size but Armijo condition still not satisfied, refusing to apply delta");
-            return false;
+        if (slack.size() > 0) {
+            record.qp_slack = std::max(record.qp_slack, slack.maxCoeff());
         }
     }
-
-    // RTI 模式兜底：最大回退次数后仍检查 merit 有限且不恶化
-    if (rti_mode_active_) {
-        alpha = alpha_min;
-        if (!applyRetraction(*ocp_, current_traj_, alpha, delta_traj_, trial)) {
-            LOG_ERROR("RTI mode retract application failed after maximum backtracking");
-            return false;
-        }
-        const double phi_min = computeMerit(trial);
-        if (std::isfinite(phi_min) && phi_min <= phi0 + 1e-12) {
-            LOG_WARN("RTI mode: merit did not worsen after maximum backtracking, applying alpha_min=", alpha);
-            return true;
-        }
-    }
-
-    LOG_ERROR("line search reached maximum backtracking iterations without satisfying Armijo condition, refusing to apply delta");
-    return false;
-}
-
-bool SQPSolver::checkConvergence()
-{
-    const int N = qp_data_->N;
-
-    // 1) 步长平稳性：delta_x / delta_u 最大绝对值
-    double max_delta = 0.0;
-    for (int k = 0; k <= N; ++k) {
-        max_delta = std::max(max_delta, delta_traj_.x[k].cwiseAbs().maxCoeff());
-    }
-    for (int k = 0; k < N; ++k) {
-        max_delta = std::max(max_delta, delta_traj_.u[k].cwiseAbs().maxCoeff());
-    }
-    if (max_delta >= options_.stationarity_tol) {
-        return false;
-    }
-
-    // 2) 动力学残差：基于当前轨迹重新计算 x_next - x[k+1]，
-    //    避免使用 applyRetraction 之前旧线性化的 b[k]。
-    //    使用轻量 discretize() 接口，避免重复计算 A/B。
-    const int nx = qp_data_->nx;
-    const int nu = qp_data_->nu;
-    (void)nu; // discretize() 默认实现内部使用，此处仅用于线性化路径一致性
-    double max_dyn_residual = 0.0;
-    int global_k = 0;
-    for (const auto& segment : ocp_->segments()) {
-        for (int i = 0; i < segment.N; ++i) {
-            Vector x_next;
-            try {
-                segment.dynamics->discretize(current_traj_.x[global_k],
-                    current_traj_.u[global_k], segment.stepSize(i), segment.v_sign,
-                    x_next);
-            } catch (const std::exception& e) {
-                LOG_ERROR("checkConvergence at step ", global_k, " dynamics callback threw exception: ",
-                    e.what());
-                return false;
-            }
-            // 防御性校验：只关心 x_next 维度与有限性
-            if (x_next.size() != nx) {
-                LOG_ERROR("checkConvergence at step", global_k, " received invalid dimension output");
-                return false;
-            }
-            if (!x_next.allFinite()) {
-                LOG_ERROR("checkConvergence at step", global_k, " received non-finite values");
-                return false;
-            }
-            const Vector defect = x_next - current_traj_.x[global_k + 1];
-            max_dyn_residual = std::max(max_dyn_residual, defect.cwiseAbs().maxCoeff());
-            ++global_k;
-        }
-    }
-    if (max_dyn_residual >= options_.kkt_tol) {
-        return false;
-    }
-
-    // 3) 一般约束违反：g(x, u) <= 0
-    double max_constr_viol = 0.0;
-    global_k = 0;
-    for (const auto& segment : ocp_->segments()) {
-        for (int i = 0; i < segment.N; ++i) {
-            const Vector& p_conv = getStageParameter(segment, i);
-            for (const auto& constraint : segment.constraints) {
-                if (!constraint ||
-                    !evaluateConstraintValue(*constraint, current_traj_.x[global_k],
-                        current_traj_.u[global_k], p_conv, global_k, /*in_parallel=*/false,
-                        mutable_g_)) {
-                    return false;
-                }
-                max_constr_viol = std::max(max_constr_viol, mutable_g_.cwiseMax(0.0).maxCoeff());
-            }
-            ++global_k;
-        }
-    }
-    if (max_constr_viol >= options_.constr_viol_tol) {
-        return false;
-    }
-
-    // 4) box 边界违反（含末端状态）
-    double max_box_viol = 0.0;
-    global_k = 0;
-    for (const auto& segment : ocp_->segments()) {
-        for (int i = 0; i < segment.N; ++i) {
-            const Vector& x = current_traj_.x[global_k];
-            const Vector& u = current_traj_.u[global_k];
-            max_box_viol = std::max(max_box_viol,
-                (segment.x_min - x).cwiseMax(0.0).maxCoeff());
-            max_box_viol = std::max(max_box_viol,
-                (x - segment.x_max).cwiseMax(0.0).maxCoeff());
-            max_box_viol = std::max(max_box_viol,
-                (segment.u_min - u).cwiseMax(0.0).maxCoeff());
-            max_box_viol = std::max(max_box_viol,
-                (u - segment.u_max).cwiseMax(0.0).maxCoeff());
-            ++global_k;
-        }
-        // 当前 segment 的末端状态边界
-        const Vector& xN = current_traj_.x[global_k];
-        max_box_viol = std::max(max_box_viol,
-            (segment.x_min - xN).cwiseMax(0.0).maxCoeff());
-        max_box_viol = std::max(max_box_viol,
-            (xN - segment.x_max).cwiseMax(0.0).maxCoeff());
-    }
-    if (max_box_viol >= options_.constr_viol_tol) {
-        return false;
-    }
-
     return true;
 }
 
@@ -1193,7 +930,7 @@ bool SQPSolver::applyRetraction(const MultiStageOCP& ocp,
                 return false;
             }
             result.u[global_k] = current.u[global_k] + alpha * delta.u[global_k];
-            if (!result.x[global_k].allFinite() || !result.u[global_k].allFinite()) {
+            if (result.x[global_k].size() != current.x[global_k].size() || !result.x[global_k].allFinite() || !result.u[global_k].allFinite()) {
                 LOG_ERROR("applyRetraction at step", global_k, " got non-finite result");
                 return false;
             }
@@ -1210,7 +947,7 @@ bool SQPSolver::applyRetraction(const MultiStageOCP& ocp,
             LOG_ERROR("applyRetraction terminal state model retract threw exception:", e.what());
             return false;
         }
-        if (!result.x[global_k].allFinite()) {
+        if (result.x[global_k].size() != current.x[global_k].size() || !result.x[global_k].allFinite()) {
             LOG_ERROR("applyRetraction got non-finite result at terminal state");
             return false;
         }

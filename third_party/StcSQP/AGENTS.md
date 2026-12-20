@@ -4,10 +4,10 @@
 
 本项目所有 Agent 必须首先阅读并遵循以下两份文档：
 
-- **设计文档**：`.github/design_document.md`
+- **设计文档** [design_document.md](design_document.md)
   - 描述 StcSQP 的整体架构、模块接口、CasADi 代码生成规范、HPIPM 配置以及 Agent 强制指令（避坑清单）。
   - 已补充 `HPIPMQPSolver` 跨迭代热启动、`SQPSolverOptions::use_qp_warm_start` 开关及 IPM 迭代统计接口说明。
-- **C++ 编程规范**：`.github/copilot-instructions.md`
+- **C++ 编程规范** [主仓库规范](../../.agents/instructions/cpp-style.md)
   - 规定本仓库的 C++17 编码风格、命名规范、注释语言（中文优先）、垂直空白密度、访问控制（`protected` 优先）、RAII、异常处理、现代 C++ 特性等强制要求。
 
 本 `AGENTS.md` 仅作为上述两份文档的**摘要与补充**，若存在冲突，以原始文档为准。
@@ -34,6 +34,23 @@ StcSQP 是一个面向自动驾驶轨迹优化的**量产级 C++ SQP 数值优�
 8. **求解器失败兜底**：`solve_qp()` 非 `SUCCESS` 时，`delta_traj_` 不可用，禁止应用到 `current_traj_`。
 9. **RTI 限制**：泊车含换挡点时 `use_rti = false`，检测到换挡点自动降级为 Full SQP。
 10. **CMake 依赖**：修改 `common.py` 后需通过 `COMMON_DEPS` 触发重新生成。
+
+## 分阶段建模契约
+
+- 状态差由模型的 difference 给出，顺序为预测减打靶。默认欧氏分量无环绕。含角度的模型必须成对实现局部差和回缩。
+- 运行步从 stepSize 和 stage_params 构造 CostContext。显式末点只求一次，控制向量为空，约束的控制雅可比为零列。未声明末点时保留末段代价加零控制的行为。
+- 按约束声明顺序记录软行。使用 QPData 的 active_rows 和 softAt，不能由最大行数假定各步布局相同。末点 C 和 d 也使用对齐内存池。HPIPM 映射一般行时，末点偏移只计状态盒。
+- 软行绑定失败应通过宿主日志指明全局配置错误，或报告零基节点号及具体冲突。运行步和末点分别标记，填充行不允许绑定。
+- 分层策略按累计时间插值和传播，具有独立节点盒的组合在粗化前拒绝。细化后的第二段从第一段的传播终点继续。
+- [通用回归](test/test_stage_model.cpp)覆盖非均匀网格、末点、混合约束及两个后端。详见[设计说明](design_document.md#stage-contract)。
+
+## 求解与诊断
+
+- 每次 solve 重建步索引和软行绑定。SoftRow.integrate 在绑定时对指定过程行的两项罚权乘实际时长。各后端直接读取 softAt(k)，不得重复缩放。monitor 汇总指定行的原始超限。
+- iterate 先记录本轮 before，acceptStep 再预测模型下降。过程与末点的常数项均从同一基准点读取。
+- 预测与试步均用一般软行正部的最小可行松弛。硬行、打靶等式与盒违反独立计罚。关闭回溯也要拒绝非有限试步。
+- HPIPM 只消费单次显式初值。未凝聚时设置工作区的参数副本。不得从迭代次数推断实际启动模式。
+- 查看 [SolveReport](src/sqp/iteration_report.h) 的退出原因与最后接受序号。RTI 单步完成不代表 Full SQP 收敛。详见[引擎契约](design_document.md#迭代与返回契约)。
 
 ## 内存对齐专节（设计文档第 9 章第 5 点）
 

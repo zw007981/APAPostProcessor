@@ -159,6 +159,20 @@ StcSQP/
 
 ## 3. 核心模块接口定义
 
+<a id="stage-contract"></a>
+
+### 分阶段求值与兼容约定
+
+本节以头文件和[通用测试](test/test_stage_model.cpp)为准。以下示意代码保留既有调用方式。
+
+1. [DynamicalSystem](src/models/dynamical_system.h) 采用 `difference(target, base)`，表示从 base 回缩到 target 所需的局部向量。默认返回普通差。两个自行车模型重写航向分量。动力学等式右端、试步的一范数、判停与诊断的无穷范数均使用预测减打靶的局部差。状态回缩规则保持原样。
+2. [CostTerm](src/costs/cost_term.hpp) 的 evaluateStage 接收时长、只读参数引用和末点标志，默认委托旧组合求值。组合树对各子项传递相同上下文。代价项自行决定是否乘步长，求解器不额外加权。串并行装配、试步均走组合求值，校验标量有限性。
+3. [MultiStageOCP](src/ocp/multi_stage_ocp.h) 的 terminal 省略时，末点使用最后一个运行代价和零控制。显式声明后，在全局 N 处一次求值，时长为零，控制长度为零，允许独立参数、纯状态代价和一般约束。未提供代价时只作数值正则化。运行步可选 N+1 个 node_bounds，出边控制盒只在前 N 项有意义。节点盒、末点盒和相邻段的共享状态盒取交集。空交集或固定初态越界直接拒绝。
+4. [QPData](src/qp/qp_data.h) 的 active_rows 取每节点有效前缀长度。C、d 和状态盒覆盖 N+1 项，D 和控制盒覆盖 N 项。按声明顺序排列不等式，soft_rows 只列上界松弛行。追加软约束时从已声明的实际行数起算。旧同构配置只适用于运行步，禁止同逐节点声明混用。每次求解重新绑定行信息，迭代内 reset 只清数值。[绑定诊断](src/sqp/sqp_algorithm.cpp)通过宿主日志回调输出。旧配置非法时报告原因、ns 和 ng_max。与逐节点声明冲突时报告 running 或 terminal 及全局零基节点号。若旧行号只在部分段有效，报告首个不适用节点、行号和该节点有效行数，拒绝进入 QP。
+5. [Dense](src/qp/dense_qp_solver.cpp) 用累计松弛数确定偏移。无对角曲率的可逆不定系统若 LDLT 无法可靠求解，改用全主元 LU。[HPIPM](src/qp/hpipm_solver.cpp) 首次求解及行数或松弛数变化时按实际布局创建工作区。构造参数 ng、ns 分别匹配池宽和全局最大松弛数。有效行不足池宽时压实列主序矩阵。软行相对一般约束的索引加上该节点的控制盒和状态盒维数，末点没有控制盒。两后端按各节点真实松弛数写回 s，只有末点也含松弛时才追加末项。
+6. [分层策略](src/strategies/manual_hierarchical_strategy.cpp) 使用累计时间，在粗控制间插值，按细网格步长连续传播。下采样按最近的区间左端点取状态和控制，单独保留最终状态。无法通用重映射的固定节点盒在粗化前显式拒绝。
+
+
 ### 3.1 状态与控制类型（对齐分配器）
 
 ```cpp
@@ -206,6 +220,10 @@ public:
                                         Vector& x_next,
                                         Matrix& A, Matrix& B) const = 0;
 
+    // 与回缩配对的局部差。
+    virtual Vector difference(const Vector& target, const Vector& base) const {
+        return target - base;
+    }
     // 【强制】流形更新：x_new = x ⊕ (alpha * delta)
     // 默认线性相加。BicycleModel 必须重写，对 theta 做 SO2::retract
     virtual void retract(const Vector& x, double alpha, const Vector& delta,
@@ -382,6 +400,7 @@ struct QPData {
     std::vector<Eigen::Map<Vector>> q;
     std::vector<Eigen::Map<Vector>> r;
     std::vector<Eigen::Map<Matrix>> C;   // ng_max x nx
+    std::vector<Eigen::Map<Matrix>> D;   // ng_max x nu
     std::vector<Eigen::Map<Vector>> d;   // ng_max
     std::vector<Eigen::Map<Vector>> lbx, ubx;
     std::vector<Eigen::Map<Vector>> lbu, ubu;
@@ -434,8 +453,9 @@ QPData::QPData(int N, int nx, int nu, int ng_max)
     total += N * AlignSize(nx);           // b
     total += (N + 1) * AlignSize(nx);     // q
     total += N * AlignSize(nu);         // r
-    total += N * AlignSize(ng_max * nx);  // C
-    total += N * AlignSize(ng_max);       // d
+    total += (N + 1) * AlignSize(ng_max * nx);  // C
+    total += N * AlignSize(ng_max * nu);        // D
+    total += (N + 1) * AlignSize(ng_max);       // d
     total += 2 * (N + 1) * AlignSize(nx); // lbx, ubx
     total += 2 * N * AlignSize(nu);       // lbu, ubu
     
@@ -492,14 +512,19 @@ QPData::QPData(int N, int nx, int nu, int ng_max)
         offset += AlignSize(nu);
     }
     
-    C.reserve(N);
-    for (int k = 0; k < N; ++k) {
+    C.reserve(N + 1);
+    for (int k = 0; k <= N; ++k) {
         C.emplace_back(&memory_pool_[offset], ng_max, nx);
         offset += AlignSize(ng_max * nx);
     }
     
-    d.reserve(N);
+    D.reserve(N);
     for (int k = 0; k < N; ++k) {
+        D.emplace_back(&memory_pool_[offset], ng_max, nu);
+        offset += AlignSize(ng_max * nu);
+    }
+    d.reserve(N + 1);
+    for (int k = 0; k <= N; ++k) {
         d.emplace_back(&memory_pool_[offset], ng_max);
         offset += AlignSize(ng_max);
     }
@@ -549,7 +574,8 @@ enum class QPSolverStatus {
     INFEASIBLE,
     NAN_IN_SOLUTION,
     INVALID_ARGUMENT,
-    UNKNOWN_ERROR
+    UNKNOWN_ERROR,
+    MINIMUM_STEP
 };
 
 class QPSolver {
@@ -559,6 +585,7 @@ public:
     virtual void setTolerance(double tol) = 0;
     // 设置下一次 solve() 的热启动初值；具体求解器可选择是否实现
     virtual void setWarmStart(const QPSolution& qp_sol) = 0;
+    virtual QPDiagnostics diagnostics() const { return {}; }
 };
 
 } // namespace stc_SQP
@@ -589,11 +616,12 @@ public:
     HPIPMQPSolver(const HPIPMQPSolver&) = delete;
     HPIPMQPSolver& operator=(const HPIPMQPSolver&) = delete;
 
-    // 软约束通过 qp_data.soft_config 传入，solve() 内部校验并设置
+    // 逐节点软约束通过softAt读取，旧同构配置仍可用。
     QPSolverStatus solve(const QPData& qp_data, QPSolution& qp_sol) override;
     void setTolerance(double tol) override;
     // 设置下一次 solve() 的 IPM 热启动 primal 初值；维度不匹配时内部自动清空缓存，退化为冷启动
     void setWarmStart(const QPSolution& qp_sol) override;
+    QPDiagnostics diagnostics() const override;
     // 读取上一次 solve() 的 HPIPM IPM 内部迭代次数
     int lastIterations() const;
     // 读取自构造以来所有成功 solve() 的 IPM 内部迭代次数累计值
@@ -610,13 +638,11 @@ private:
 } // namespace stc_SQP
 ```
 
-**热启动说明**：
-- `setWarmStart()` 将传入的 `QPSolution`（含 `x`/`u`/`s`）写入 HPIPM 内部 `qp_sol`；
-- `solve()` 在每次调用入口先重置 `warm_start` 标志为 0，仅在缓存有效且维度匹配时开启为 1，避免 stale 标志污染；
-- 求解成功后用本次解自动更新缓存，求解失败或不可行时强制清空缓存；
-- Partial Condensing 路径下，原始 OCP 解先写入 `qp_sol`，再通过 `d_part_cond_qp_cond_sol` 凝聚到 `cond_qp_sol` 作为热启动初值；
-- 当前 `QPSolution` 不携带对偶变量，因此仅实现 primal-only 热启动（HPIPM warm_start 模式 1）；
-- `lastIterations()`/`totalIterations()` 通过 HPIPM C API `d_ocp_qp_solver_get_iter` / `d_ocp_qp_ipm_get_iter` 读取，用于 benchmark 数据驱动决策。
+**热启动与退出证据**
+
+- setWarmStart 提供下一次 solve 的原始变量初值。调用入口先消费授权，校验状态、控制与各节点松弛的长度和有限性。成功求解不会自动打开下一次热启动。输入错误和后端失败均清空本次输出。
+- 非凝聚路径使用工作区深拷贝后的 ws.arg->ipm_arg。凝聚路径将初值经 d_part_cond_qp_cond_sol 映射到宏步。两条路径都在求解前直接设置实际参数，冷启动为 0，显式原始变量热启动为 1。全 SQP 仅在 use_qp_warm_start 打开时将本次外循环上轮的成功解传给下一轮。
+- diagnostics 记录原始退出码、实际模式、迭代数与平稳性、等式、不等式、互补残差。未进入后端时原码为 −1。lastIterations 含失败轮，totalIterations 沿用成功轮累计口径。MIN_STEP 映射为 MINIMUM_STEP，与 MAX_ITER_REACHED 分开。
 
 ### 3.9 CasADi 包装器（预分配工作区 + 线程克隆）
 
@@ -715,6 +741,7 @@ public:
 
     bool rtiDowngraded() const;
     bool converged() const;
+    const SolveReport& report() const;
 
 protected:
     bool iterate();
@@ -736,11 +763,10 @@ protected:
         const Vector& x, const Vector& u, const Vector& p, int global_k,
         bool in_parallel, Vector& g, Matrix& Cx, Matrix& Cu) const;
     bool solveQP();
-    bool lineSearch(double& alpha);
+    bool acceptStep(IterationReport& record);
     double computeMerit(const Trajectory& traj) const;
-    double computeDirectionalDerivative() const;
-    double computeConstraintViolation(const Trajectory& traj) const;
-    bool checkConvergence();
+    bool evaluateResiduals(const Trajectory& trajectory, bool model, Residuals& out) const;
+    bool checkConvergence(const IterationReport& record) const;
     bool applyRetraction(const MultiStageOCP& ocp, const Trajectory& current,
         double alpha, const Trajectory& delta, Trajectory& result);
 
@@ -772,6 +798,16 @@ protected:
 `AutoAdaptiveStrategy` / `ManualHierarchicalStrategy` 内部构造 `HPIPMQPSolver` 与 `SQPSolver`，
 按自身逻辑配置 `cond_N`、`use_omp`、迭代次数等参数后调用 `SQPSolver::solve()`。
 这一反向避免了 `SQPSolver` 依赖策略抽象，简化了对象生命周期，与 5.1 的策略接口仍然兼容。
+
+#### 迭代与返回契约
+
+[求解入口](src/sqp/sqp_algorithm.cpp)每次构造一次全局步描述、盒交集和软行索引。绑定时对启用 SoftRow.integrate 的过程行将步长乘入两项罚权，末点只计一次。Dense、HPIPM 及残差评估均直接读取 softAt(k) 中的权重。monitor 标记需要单独观察原始违反量的一组行。引擎不解释该组的业务含义。
+
+iterate 在首轮求值写入 before，后续轮次从上一轮 after 继承。acceptStep 随后调用模型预测。QP 只提供目标增量，预测需加回本轮 before 中的过程和末点代价，软行罚与硬违反则按预测状态重新计算。零方向的预测下降量应为零。
+
+[步长接受](src/sqp/step_acceptance.cpp)用二次代价、仿射一般行、打靶等式和增量盒预测全步下降，用实际非线性求值检验回缩后的候选。独立上界松弛取原始行正部，用同样的一次与二次罚计算预测和实际代价。硬行正部、盒越界和打靶缺陷的一范数另乘 merit_penalty。回溯按全步模型下降量乘步长及 Armijo 系数决定是否接受。关闭线搜索仍检查试步有效性。原始轨迹只在接受后替换。
+
+[诊断](src/sqp/iteration_report.h)记录试步前、全步和保留点的目标分项、最坏残差、后端状态和步长。Full SQP 仅在未缩放增量、打靶缺陷、硬行与盒越界均达标时标记收敛，未声称完整 KKT 条件成立。RTI 单步完成时 solve 返回真，converged 返回假。新调用清空旧输出，失败时保留本次最后接受点及其序号，零次接受时输出为空。
 
 ### 3.11 业务层：ProblemUpdater（完备性断言）
 

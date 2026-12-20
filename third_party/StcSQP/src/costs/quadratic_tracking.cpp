@@ -31,7 +31,9 @@ QuadraticTrackingCost::QuadraticTrackingCost(const Vector& x_ref, const Matrix& 
         throw std::invalid_argument("QuadraticTrackingCost: R must be symmetric");
     }
     validatePositiveSemidefinite(Q_, "Q");
-    validatePositiveSemidefinite(R_, "R");
+    if (R_.rows() > 0) {
+        validatePositiveSemidefinite(R_, "R");
+    }
     if (theta_idx_ < -1 || theta_idx_ >= nx) {
         throw std::invalid_argument("QuadraticTrackingCost: theta_idx out of range");
     }

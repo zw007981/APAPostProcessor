@@ -1,5 +1,4 @@
 #include "post_processor.h"
-#include "MINCO_XY/spatial/spatial_route_config.h"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +10,6 @@
 #include <utility>
 
 #include "../preprocessing/preprocessing_pipeline.h"
-#include "../util/topology_cleaner.h"
 #include "MINCO_THETA_S/minco_theta_s_esdf_penalty.h"
 #include "MINCO_THETA_S/minco_theta_s_maneuver_melter.h"
 #include "MINCO_THETA_S/minco_theta_s_maneuver_segmenter.h"
@@ -28,13 +26,15 @@
 #include "MINCO_XY/minco_xy_maneuver_melter.h"
 #include "MINCO_XY/minco_xy_maneuver_segmenter.h"
 #include "MINCO_XY/minco_xy_solver.h"
-#include "iLQR/ilqr_solver.h"
-#include "NMPC/vehicle_circle_geometry.h"
+#include "MINCO_XY/spatial/spatial_route_config.h"
+#include "NMPC/delivery.h"
+#include "NMPC/phase_optimizer.h"
 #include "collision_check.h"
+#include "iLQR/ilqr_solver.h"
 
 namespace apa_post_processor {
 namespace {
-// NMPC与MINCO_THETA_S共用的最大碰撞侵入深度，单位m。
+// MINCO_THETA_S的最大碰撞侵入深度，单位m。
 constexpr double kMaxAcceptableCollisionDepth = 0.02;
 // 保持时间域基线的空退火表，仅执行配置给定的最终阶段。
 constexpr std::array<double, 0> ANNEAL_EPSILON_LADDER{};
@@ -63,6 +63,10 @@ PreprocessingPipelineConfig BuildPipelineConfig(const NMPCConfig& nmpc_config) {
     cfg.speed = nmpc_config.speed;
     cfg.diff_flat = nmpc_config.diff_flat;
     cfg.resampler = nmpc_config.resampler;
+    const auto& limits = nmpc_config.path_to_ocp_config;
+    cfg.resampler.max_steer_angular_accel = limits.max_steer_angular_accel;
+    cfg.resampler.steer_rate_limit = limits.steer_rate_limit;
+    cfg.resampler.max_jerk = limits.max_jerk;
     cfg.corridor = nmpc_config.corridor;
     cfg.use_static_corridor = nmpc_config.use_static_corridor;
     cfg.collision_safety_margin = nmpc_config.collision_safety_margin;
@@ -196,33 +200,111 @@ PostProcessorResult PostProcessor::optimize(
     const Path& init_path, const NMPCConfig& nmpc_config,
     const AdaptiveRetryConfig& retry_config) const {
     (void)retry_config;
-    auto attempt = runSingleAttempt(init_path, nmpc_config);
+    auto attempt = this->runSingleAttempt(init_path, nmpc_config);
     PostProcessorResult result;
     result.optimized_path = std::move(attempt.optimized_path);
-    result.success = !result.optimized_path.empty();
+    result.optimized_trajectory = std::move(attempt.nmpc_traj);
+    result.success = !result.optimized_trajectory.empty() &&
+                     !result.optimized_path.empty() &&
+                     attempt.nmpc_report.is_object() &&
+                     attempt.nmpc_report.value("passed", false);
+    result.output_level =
+        result.success ? attempt.level : OutputLevel::kFallback;
+    if (!result.success) {
+        result.optimized_path = Path{};
+        result.optimized_trajectory.clear();
+    }
     result.used_retry = false;
     result.message = attempt.message;
     result.total_time_ms = attempt.time_ms;
     // 先填充输出轨迹再统计（final_maneuvers 依赖轨迹内容）
     result.algorithm = "nmpc";
-    result.optimized_trajectory = std::move(attempt.nmpc_traj);
-    // 按统一口径填充加宽窗几何曲率和运动学曲率。
-    if (!result.optimized_trajectory.empty()) {
-        result.optimized_trajectory.finalizeKappa(vehicle_params_.wheelbase);
+    result.nmpc_report = std::move(attempt.nmpc_report);
+    if (result.nmpc_report.is_null()) {
+        result.nmpc_report = {
+            {"passed", false}, {"source", "none"}, {"reason", result.message}};
     }
-    result.output_level = result.success ? OutputLevel::kFullSuccess
-                                         : OutputLevel::kFallback;
+    // 将执行器假设和请求车辆限制一起写入报告，回退时也可查。
+    const auto& grid = nmpc_config.resampler;
+    const auto& limits = nmpc_config.path_to_ocp_config;
+    result.effective_config = {
+        {"algorithm", result.algorithm},
+        {"terminal_position_m",
+         nmpc_config.terminal_position_error_threshold > 0
+             ? std::min(0.05, nmpc_config.terminal_position_error_threshold)
+             : 0.05},
+        {"terminal_heading_deg",
+         nmpc_config.terminal_heading_error_threshold_deg > 0
+             ? std::min(1.5, nmpc_config.terminal_heading_error_threshold_deg)
+             : 1.5},
+        {"length", vehicle_params_.length},
+        {"width", vehicle_params_.width},
+        {"rear_overhang", vehicle_params_.rear_overhang},
+        {"speed", limits.max_speed},
+        {"accel_limit", limits.accel_limit},
+        {"steer_rate_limit", limits.steer_rate_limit},
+        {"resolution", esdf_map_.getResolution()},
+        {"outer_radius", footprint_model_.getOuterRadius()},
+        {"outer_row_num", footprint_model_.getOuterRowNum()},
+        {"wheelbase", vehicle_params_.wheelbase},
+        {"steer", vehicle_params_.max_steer_angle},
+        {"rate", vehicle_params_.max_steer_rate},
+        {"accel", vehicle_params_.max_accel},
+        {"decel", vehicle_params_.max_decel},
+        {"iteration_limit", nmpc_config.max_iter},
+        {"line_search", nmpc_config.use_line_search},
+        {"position_tracking_weight", nmpc_config.position_tracking_weight},
+        {"position_deadband_m", nmpc_config.max_position_deviation_from_ref},
+        {"regularization", nmpc_config.sqp_hessian_regularization},
+        {"hpipm_tol", nmpc_config.hpipm_tol},
+        {"step_tol", nmpc_config.sqp_stationarity_tol},
+        {"defect_tol", nmpc_config.sqp_kkt_tol},
+        {"hard_tol", nmpc_config.sqp_constr_viol_tol},
+        {"resampler",
+         {{"allow_stationary_steering", grid.allow_stationary_steering},
+          {"shift_duration", grid.shift_duration},
+          {"parallel_shift", grid.parallel_shift},
+          {"n_max_pool", grid.n_max_pool},
+          {"steer_safe_rate",
+           grid.steer_safe_rate_ratio * std::min(vehicle_params_.max_steer_rate,
+                                                 limits.steer_rate_limit)},
+          {"max_steer_angular_accel", limits.max_steer_angular_accel},
+          {"max_jerk", limits.max_jerk}}}};
+    const auto& phases = nmpc_config.phases;
+    result.effective_config["phases"] = {
+        {"enabled", phases.enabled},
+        {"short_angle_seed", phases.short_angle_seed},
+        {"jerk_weight_floor", phases.jerk_weight_floor},
+        {"margin_floor", phases.margin_floor},
+        {"deadband_cap", phases.deadband_cap},
+        {"iterations", phases.iterations},
+        {"rounds", phases.rounds},
+        {"length_weight", phases.length_weight},
+        {"sparsity_weight", phases.sparsity_weight},
+        {"recovery_weight", phases.recovery_weight},
+        {"scale", phases.scale},
+        {"tracking", phases.tracking},
+        {"time_scale", phases.time_scale},
+        {"spacing", phases.spacing},
+        {"activation", phases.activation},
+        {"regularization", phases.regularization}};
+    result.effective_config["jerk_weight"] = limits.smoothing_jerk_weight;
+    if (result.nmpc_report.contains("phases")) {
+        const auto& proof = result.nmpc_report.at("phases");
+        result.used_retry = proof.contains("previous");
+        if (!proof.value("restored", true)) {
+            result.effective_config["jerk_weight"] = proof.at("jerk_weight");
+            result.effective_config["position_deadband_m"] =
+                proof.at("position_deadband_m");
+        }
+    }
     if (!attempt.preprocessed_traj.empty()) {
         result.intermediate_traces.emplace_back(
             "preprocessed", std::move(attempt.preprocessed_traj));
     }
-    // 物理方向段数（v 变号）为默认口径；轨迹缺失（回退预处理路径）时
-    // 回退为 Path 机动段标签数
     result.final_maneuvers =
-        result.optimized_trajectory.empty()
-            ? static_cast<int>(result.optimized_path.numManeuvers())
-            : result.optimized_trajectory.countDirectionRuns();
-    result.final_length = result.optimized_path.length();
+        static_cast<int>(result.optimized_path.numManeuvers());
+    result.final_length = result.optimized_trajectory.length();
     return result;
 }
 
@@ -231,185 +313,94 @@ PostProcessor::AttemptResult PostProcessor::runSingleAttempt(
     AttemptResult result;
     const auto t_start = std::chrono::steady_clock::now();
 
-    // 单次全链路求解：预处理 → OCP → NMPC → 碰撞检查 → 拓扑清洗
-    const auto pipeline_config = BuildPipelineConfig(nmpc_config);
-    auto solveFullPipeline = [&](const Path& input_path,
-                                 Trajectory* preprocessed_out = nullptr,
-                                 Trajectory* nmpc_out = nullptr) -> Path {
-        try {
-            const PreprocessingPipeline pipeline(
-                pipeline_config, vehicle_params_, footprint_model_, esdf_map_);
-            const auto pipe_result = pipeline.run(input_path);
-            if (!pipe_result.success) {
-                return Path{};
+    try {
+        if (init_path.empty()) {
+            throw std::invalid_argument("Empty NMPC request");
+        }
+        const auto& first = init_path.front();
+        const auto config = BuildPipelineConfig(nmpc_config);
+        const PreprocessingPipeline pipeline(config, vehicle_params_,
+                                             footprint_model_, esdf_map_);
+        const auto pipe =
+            pipeline.run(init_path, first.hasV() ? first.getV() : 0.0,
+                         first.hasDelta() ? first.getDelta() : 0.0);
+        if (!pipe.success) {
+            throw std::runtime_error("Preprocessing failed: " +
+                                     pipe.status_msg);
+        }
+        if (pipe.z_ref.size() != pipe.delta_t.size() + 1) {
+            throw std::runtime_error("Invalid preprocessing timeline");
+        }
+        // 每个区间只增加一个右端点，保留真实时间和全部停驻。
+        auto& reference = result.preprocessed_traj;
+        reference.reserve(pipe.z_ref.size());
+        double time = 0;
+        for (std::size_t k = 0; k < pipe.z_ref.size(); ++k) {
+            if (k) {
+                time += pipe.delta_t[k - 1];
             }
-            // 填充预处理轨迹点（带时间戳）
-            if (preprocessed_out) {
-                preprocessed_out->clear();
-                preprocessed_out->reserve(pipe_result.z_ref.size());
-                double t = 0.0;
-                for (std::size_t i = 0; i < pipe_result.z_ref.size(); ++i) {
-                    TrajectoryPoint tp = pipe_result.z_ref[i];
-                    if (i > 0 && i - 1 < pipe_result.delta_t.size()) {
-                        t += pipe_result.delta_t[i - 1];
-                    }
-                    tp.setT(t);
-                    preprocessed_out->push_back(tp);
-                }
+            auto sample = pipe.z_ref[k];
+            sample.setT(time);
+            reference.push_back(std::move(sample));
+        }
+        const nmpc_delivery::Context context{init_path, vehicle_params_,
+                                             footprint_model_, esdf_map_,
+                                             nmpc_config};
+        nmpc_delivery::Selection selected;
+        if (nmpc_config.phases.enabled) {
+            nmpc_config.phases.validate();
+            try {
+                selected = nmpc_phase::Optimize(context, pipe);
+            } catch (const std::exception& error) {
+                selected.report = {{"reason", error.what()},
+                                   {"rounds", nlohmann::json::array()}};
             }
+        }
+        if (!selected.full) {
+            auto diagnostics = std::move(selected.report);
             const PreprocessingToOcpConverter converter(
                 vehicle_params_, nmpc_config.path_to_ocp_config);
-            const auto conv = converter.convert(input_path, pipe_result);
-            auto local_nmpc_config = nmpc_config;
-            local_nmpc_config.static_corridor_C = conv.static_corridor_C;
-            local_nmpc_config.static_corridor_d = conv.static_corridor_d;
-            const NmpcSolver nmpc_solver(vehicle_params_, footprint_model_,
-                                         local_nmpc_config);
-            const auto nmpc_result =
-                nmpc_solver.optimize(conv.ocp, conv.init_guess, esdf_map_);
-            // 填充 NMPC 轨迹点（带时间戳，与预处理共用时间网格）。
-            if (nmpc_out && !nmpc_result.trajectory.x.empty()) {
-                nmpc_out->clear();
-                const std::size_t total_states =
-                    nmpc_result.trajectory.x.size();
-                nmpc_out->reserve(total_states);
-                int global_k = 0;
-                int global_u = 0;
-                double t = 0.0;
-                for (std::size_t seg_idx = 0;
-                     seg_idx < nmpc_result.segment_steps.size(); ++seg_idx) {
-                    const int step_num = nmpc_result.segment_steps[seg_idx];
-                    for (int i = 0; i <= step_num; ++i) {
-                        const auto& state =
-                            nmpc_result.trajectory
-                                .x[static_cast<std::size_t>(global_k + i)];
-                        TrajectoryPoint tp(state(0), state(1), state(2));
-                        tp.setV(state(3));
-                        tp.setDelta(state(4));
-                        // 七维模型从各点状态读取加速度和转角速率。
-                        // 五维模型从控制序列读取，末点无对应控制。
-                        if (state.size() >= 7) {
-                            tp.setA(state(5));
-                            tp.setDeltaDot(state(6));
-                        } else if (i < step_num) {
-                            const auto& control =
-                                nmpc_result.trajectory
-                                    .u[static_cast<std::size_t>(global_u + i)];
-                            tp.setA(control(0));
-                            tp.setDeltaDot(control(1));
-                        }
-                        if (i > 0) {
-                            // 从 pipe_result.delta_t 取时间步长
-                            const std::size_t dt_idx =
-                                static_cast<std::size_t>(global_k + i - 1);
-                            if (dt_idx < pipe_result.delta_t.size()) {
-                                t += pipe_result.delta_t[dt_idx];
-                            }
-                        }
-                        tp.setT(t);
-                        nmpc_out->push_back(tp);
-                    }
-                    global_k += step_num;
-                    global_u += step_num;
-                }
+            const auto problem = converter.convert(init_path, pipe);
+            auto local = nmpc_config;
+            local.static_corridor_C = problem.static_corridor_C;
+            local.static_corridor_d = problem.static_corridor_d;
+            const NmpcSolver solver(vehicle_params_, footprint_model_, local);
+            const auto raw =
+                solver.optimize(problem.ocp, problem.init_guess, esdf_map_);
+            selected = nmpc_delivery::Select(context, raw, reference,
+                                             problem.interval_directions);
+            if (nmpc_config.phases.enabled) {
+                // 记录试算与原网格恢复的总求解时间。
+                selected.report["solver_ms"] =
+                    raw.solve_time_ms + diagnostics.value("solver_ms", 0.0);
+                diagnostics.erase("solver_ms");
+                diagnostics["restored"] = true;
+                selected.report["phases"] = std::move(diagnostics);
             }
-            if (nmpc_result.trajectory.x.empty()) {
-                // NMPC 失败但预处理成功 → 回退到预处理轨迹
-                Path fallback;
-                for (const auto& z : pipe_result.z_ref) {
-                    fallback.addPoint(z);
-                }
-                fallback.finalize();
-                result.message =
-                    "NMPC solve failed, falling back to preprocessing";
-                result.nmpc_had_output = false;
-                return fallback;
-            }
-            // 碰撞安全检查
-            double max_collision = 0.0;
-            const double R = footprint_model_.getOuterRadius();
-            for (const auto& x : nmpc_result.trajectory.x) {
-                const double c = std::cos(x(2)), s = std::sin(x(2));
-                for (const auto& local :
-                     vehicle_circle_geometry::ExtractLocalCircleCenters(
-                         footprint_model_, CircleType::OUTER)) {
-                    const double wx = x(0) + local.x() * c - local.y() * s;
-                    const double wy = x(1) + local.x() * s + local.y() * c;
-                    const double d = esdf_map_.getDist(wx, wy);
-                    max_collision = std::max(max_collision, R - d);
-                }
-            }
-            if (max_collision > kMaxAcceptableCollisionDepth) {
-                LOG_FMT_WARN(
-                    "NMPC collision depth {:.4f}m exceeds threshold, "
-                    "falling back",
-                    max_collision);
-                // 碰撞超标 → 回退到预处理轨迹
-                Path fallback;
-                for (const auto& z : pipe_result.z_ref) {
-                    fallback.addPoint(z);
-                }
-                fallback.finalize();
-                result.message = "NMPC collision depth " +
-                                 std::to_string(max_collision) +
-                                 "m, falling back to preprocessing";
-                result.nmpc_had_output = false;
-                return fallback;
-            }
-            // ToPath + 拓扑清洗
-            Path optimized = NmpcSolver::ToPath(nmpc_result);
-            const std::size_t before = optimized.numManeuvers();
-            auto& maneuvers = optimized.getManeuvers();
-            TopologyCleanupConfig cleanup_config;
-            ClassifyAndResetManeuvers(maneuvers, cleanup_config);
-            int pivot_count = 0;
-            for (const auto& m : maneuvers) {
-                if (m.direction == Direction::PIVOT) {
-                    ++pivot_count;
-                }
-            }
-            optimized = ReconstructPath(maneuvers);
-            const double diag_collision = ComputeMaxCollisionDepth(
-                optimized, esdf_map_, footprint_model_);
-            LOG_FMT_INFO(
-                "Topology Cleanup: maneuvers {}→{}, PIVOT={}, "
-                "collision_depth={:.4f}m",
-                before, optimized.numManeuvers(), pivot_count, diag_collision);
-            // 记录 NMPC 收敛状态到 message（供外层使用）
-            result.nmpc_converged = nmpc_result.converged;
-            result.nmpc_had_output = true;
-            result.message = nmpc_result.converged
-                                 ? "NMPC converged"
-                                 : "NMPC did not fully converge, using last "
-                                   "iterate";
-            return optimized;
-        } catch (const std::exception& e) {
-            LOG_FMT_WARN("solveFullPipeline exception: {}", e.what());
-            return Path{};
         }
-    };
-
-    try {
-        Path best_path = solveFullPipeline(init_path, &result.preprocessed_traj,
-                                           &result.nmpc_traj);
-        if (best_path.empty()) {
-            result.message = "Initial NMPC solve failed";
-            const auto t_end = std::chrono::steady_clock::now();
-            result.time_ms =
-                std::chrono::duration<double, std::milli>(t_end - t_start)
-                    .count();
-            return result;
-        }
-        result.optimized_path = std::move(best_path);
-        result.nmpc_had_output = true;
-    } catch (const std::exception& e) {
-        result.message = std::string("Attempt failed: ") + e.what();
-        result.nmpc_had_output = false;
+        result.nmpc_converged =
+            selected.report.value("solver_converged", false);
+        result.nmpc_had_output =
+            !selected.fallback && !selected.trajectory.empty();
+        result.level = selected.full            ? OutputLevel::kFullSuccess
+                       : result.nmpc_had_output ? OutputLevel::kDegraded
+                                                : OutputLevel::kFallback;
+        result.nmpc_report = std::move(selected.report);
+        result.optimized_path = std::move(selected.path);
+        result.nmpc_traj = std::move(selected.trajectory);
+        result.message =
+            selected.full       ? "NMPC converged and verified"
+            : selected.fallback ? "Verified preprocessing fallback"
+            : result.nmpc_had_output
+                ? "Verified degraded NMPC trajectory"
+                : result.nmpc_report.value("reason", "No verified trajectory");
+    } catch (const std::exception& error) {
+        result.message = error.what();
+        LOG_FMT_WARN("NMPC rejected: {}", result.message);
     }
-
-    const auto t_end = std::chrono::steady_clock::now();
-    result.time_ms =
-        std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    result.time_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t_start)
+                         .count();
     return result;
 }
 

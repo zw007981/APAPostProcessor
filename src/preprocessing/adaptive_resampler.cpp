@@ -2,37 +2,105 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
 
 #include "../util/constants.h"
+#include "rest_motion.h"
+#include "speed_profile_planner.h"
 
 namespace apa_post_processor {
 namespace {
-// 单段 Maneuver 最少有效样本点
-constexpr int kHardMinActivePerSegment = 4;
-// 原地打轮补丁的最少点数
-constexpr int kMinPaddingCount = 1;
-// 全退化场景兜底 delta_t_min (s)
-constexpr double kFallbackDeltaTMin = 0.1;
+// 三个常跃度相位共享两处切换状态。
+constexpr int MIN_MOTION_POINTS = 4;
+// 只吸收停车接缝的转角舍入误差(rad)。
+constexpr double HOLD_ANGLE_TOLERANCE = 1e-10;
+
+// 停车接缝只容许计算舍入，不以零速跨越位置或航向差。
+bool SamePose(const TrajectoryPoint& left, const TrajectoryPoint& right) {
+    return std::hypot(left.x - right.x, left.y - right.y) <= 1e-8 &&
+           std::abs(std::remainder(left.theta - right.theta, 2.0 * PI)) <= 1e-8;
+}
+
+// 任何失败均丢弃部分参考，以免调用方误用。
+AdaptiveResamplerResult Failure(const std::string& reason) {
+    AdaptiveResamplerResult result;
+    result.status_msg = reason;
+    return result;
+}
+
+// 按段内弧长插值，航向走最短角差，转角有机械限位。
+TrajectoryPoint Interpolate(const TrajectoryPoint& left,
+                            const TrajectoryPoint& right, double ratio) {
+    if (ratio <= 0.0) {
+        return left;
+    }
+    if (ratio >= 1.0) {
+        return right;
+    }
+    const auto blend = [ratio](double a, double b) {
+        return a + ratio * (b - a);
+    };
+    TrajectoryPoint point(
+        blend(left.x, right.x), blend(left.y, right.y),
+        left.theta +
+            ratio * std::remainder(right.theta - left.theta, 2.0 * PI));
+    point.setV(blend(left.getV(), right.getV()));
+    point.setA(blend(left.getA(), right.getA()));
+    point.setDelta(blend(left.getDelta(), right.getDelta()));
+    point.setDeltaDot(blend(left.getDeltaDot(), right.getDeltaDot()));
+    return point;
+}
+
+// 先保留每段三个运动区间，再按弧长分摊剩余额度。
+std::vector<int> Allocate(const std::vector<double>& lengths, int budget,
+                          const AdaptiveResamplerConfig& config) {
+    const int minimum = MIN_MOTION_POINTS * static_cast<int>(lengths.size());
+    const double total = std::accumulate(lengths.begin(), lengths.end(), 0.0);
+    const int nominal = static_cast<int>(
+        std::min<double>(std::round(total / config.nominal_step_s),
+                         config.n_max_pool - config.memory_pool_margin));
+    const int extra = std::clamp(nominal, minimum, budget) - minimum;
+    std::vector<int> counts;
+    counts.reserve(lengths.size());
+    double cumulative = 0.0;
+    int used = 0;
+    for (double length : lengths) {
+        cumulative += length;
+        const int target =
+            static_cast<int>(std::round(extra * (cumulative / total)));
+        counts.push_back(MIN_MOTION_POINTS + target - used);
+        used = target;
+    }
+    return counts;
+}
 }  // namespace
 
 AdaptiveResampler::AdaptiveResampler(const AdaptiveResamplerConfig& config)
     : config_(config) {
-    if (config_.n_max_pool <= 0 || config_.n_min_active_per_segment < 1 ||
-        config_.nominal_step_s <= 0.0 || config_.density_w_base < 0.0 ||
-        config_.density_w_kappa < 0.0 || config_.density_w_obs < 0.0 ||
-        config_.dense_step_dist <= 0.0 || config_.steer_padding_epsilon < 0.0 ||
-        config_.steer_safe_rate_ratio <= 0.0 ||
-        config_.steer_safe_rate_ratio > 1.0 ||
-        config_.min_segment_arc_length_for_degradation < 0.0 ||
-        config_.time_reintegration_epsilon <= 0.0 ||
-        config_.memory_pool_margin < 0 ||
-        config_.obstacle_density_margin < 0.0) {
-        throw std::invalid_argument(
-            "AdaptiveResamplerConfig contains invalid values");
+    config_.validate();
+}
+
+void AdaptiveResamplerConfig::validate() const {
+    for (double value : {nominal_step_s, dense_step_dist, steer_safe_rate_ratio,
+                         steer_rate_limit, max_steer_angular_accel, max_jerk,
+                         time_reintegration_epsilon}) {
+        if (!std::isfinite(value) || value <= 0.0) {
+            throw std::invalid_argument("Invalid resampling scale or limit");
+        }
+    }
+    for (double value :
+         {density_w_base, density_w_kappa, density_w_obs, steer_padding_epsilon,
+          min_segment_arc_length_for_degradation, obstacle_density_margin,
+          shift_duration}) {
+        if (!std::isfinite(value) || value < 0.0) {
+            throw std::invalid_argument("Invalid density or shift duration");
+        }
+    }
+    if (n_max_pool <= 0 || n_min_active_per_segment < 1 ||
+        steer_safe_rate_ratio > 1.0 || memory_pool_margin < 0) {
+        throw std::invalid_argument("Invalid resampling budget or rate ratio");
     }
 }
 
@@ -40,586 +108,414 @@ void AdaptiveResampler::validateInputs(
     const std::vector<AdaptiveResamplerSegmentInput>& segments,
     const VehicleParams& vehicle_params) const {
     if (segments.empty()) {
-        throw std::invalid_argument(
-            "AdaptiveResampler requires at least one segment");
+        throw std::invalid_argument("Missing motion segments");
     }
-    if (vehicle_params.wheelbase <= 0.0 ||
-        vehicle_params.max_steer_rate <= 0.0) {
-        throw std::invalid_argument(
-            "AdaptiveResampler requires positive wheelbase and max_steer_rate");
+    for (double limit :
+         {vehicle_params.wheelbase, vehicle_params.max_steer_angle,
+          vehicle_params.max_steer_rate, vehicle_params.max_accel,
+          -vehicle_params.max_decel}) {
+        if (!std::isfinite(limit) || limit <= 0.0) {
+            throw std::invalid_argument("Invalid vehicle limit");
+        }
     }
-    for (std::size_t j = 0; j < segments.size(); ++j) {
-        const auto& seg = segments[j];
-        if (seg.states.size() != seg.dense_points.size()) {
+    for (const auto& leg : segments) {
+        const auto size = leg.states.size();
+        if (size < 2 || leg.dense_points.size() != size ||
+            (!leg.times.empty() && leg.times.size() != size) ||
+            (leg.direction != Direction::FORWARD &&
+             leg.direction != Direction::BACKWARD)) {
             throw std::invalid_argument(
-                "AdaptiveResampler segment " + std::to_string(j) +
-                ": states and dense_points sizes mismatch");
+                "Invalid segment dimensions or direction");
         }
-        if (seg.states.size() < 2) {
-            throw std::invalid_argument("AdaptiveResampler segment " +
-                                        std::to_string(j) +
-                                        " requires at least 2 points");
-        }
-        for (std::size_t i = 0; i < seg.states.size(); ++i) {
-            if (!seg.states[i].hasV() || !seg.states[i].hasA() ||
-                !seg.states[i].hasDelta() || !seg.states[i].hasDeltaDot()) {
-                throw std::invalid_argument("AdaptiveResampler segment " +
-                                            std::to_string(j) + " point " +
-                                            std::to_string(i) +
-                                            " is missing v/a/delta/delta_dot");
+        for (std::size_t i = 0; i < size; ++i) {
+            const auto& point = leg.states[i];
+            const auto& dense = leg.dense_points[i];
+            if (!point.hasV() || !point.hasA() || !point.hasDelta() ||
+                !point.hasDeltaDot() || !std::isfinite(point.x) ||
+                !std::isfinite(point.y) || !std::isfinite(point.theta) ||
+                !std::isfinite(point.getV()) || !std::isfinite(point.getA()) ||
+                !std::isfinite(point.getDelta()) ||
+                !std::isfinite(point.getDeltaDot()) ||
+                (leg.direction == Direction::FORWARD ? point.getV() < 0.0
+                                                     : point.getV() > 0.0)) {
+                throw std::invalid_argument("Invalid resampling state");
             }
-            if (!std::isfinite(seg.states[i].x) ||
-                !std::isfinite(seg.states[i].y) ||
-                !std::isfinite(seg.states[i].theta) ||
-                !std::isfinite(seg.states[i].getV()) ||
-                !std::isfinite(seg.states[i].getA()) ||
-                !std::isfinite(seg.states[i].getDelta()) ||
-                !std::isfinite(seg.states[i].getDeltaDot())) {
-                throw std::invalid_argument("AdaptiveResampler segment " +
-                                            std::to_string(j) + " point " +
-                                            std::to_string(i) +
-                                            " contains non-finite value");
+            if (!std::isfinite(dense.s) ||
+                (i && dense.s <= leg.dense_points[i - 1].s) ||
+                (!leg.times.empty() &&
+                 (!std::isfinite(leg.times[i]) ||
+                  (i && leg.times[i] <= leg.times[i - 1])))) {
+                throw std::invalid_argument("Invalid motion grid");
             }
-        }
-        for (std::size_t i = 1; i < seg.dense_points.size(); ++i) {
-            if (seg.dense_points[i].s < seg.dense_points[i - 1].s - EPSILON) {
-                throw std::invalid_argument(
-                    "AdaptiveResampler segment " + std::to_string(j) +
-                    " dense_points arc length s must be non-decreasing");
+            for (const auto& circle : dense.circles) {
+                if (!std::isfinite(circle.dist)) {
+                    throw std::invalid_argument("Non-finite circle distance");
+                }
             }
         }
     }
-}
-
-double AdaptiveResampler::computeSegmentArcLength(
-    const AdaptiveResamplerSegmentInput& segment) const {
-    const auto& dp = segment.dense_points;
-    return dp.back().s - dp.front().s;
-}
-
-int AdaptiveResampler::computeBaseTotalDimension(double total_arc_length,
-                                                 int segment_count) const {
-    if (segment_count <= 0 || total_arc_length <= 0.0) {
-        return 0;
-    }
-    const double nominal_count =
-        std::round(total_arc_length / config_.nominal_step_s);
-    const double lower_bound =
-        static_cast<double>(segment_count * kHardMinActivePerSegment);
-    const double upper_bound =
-        static_cast<double>(config_.n_max_pool - config_.memory_pool_margin);
-    const double clamped =
-        std::max(lower_bound, std::min(nominal_count, upper_bound));
-    return static_cast<int>(clamped);
-}
-
-std::vector<int> AdaptiveResampler::distributeActivePoints(
-    const std::vector<double>& segment_arc_lengths, int base_total) const {
-    const int segment_count = static_cast<int>(segment_arc_lengths.size());
-    std::vector<int> active_counts(segment_count, kHardMinActivePerSegment);
-    if (base_total <= segment_count * kHardMinActivePerSegment) {
-        return active_counts;
-    }
-    const double total_length = std::accumulate(segment_arc_lengths.begin(),
-                                                segment_arc_lengths.end(), 0.0);
-    // 极端退化场景下直接返回硬下限
-    if (total_length <= 1e-12) {
-        return active_counts;
-    }
-    int remaining = base_total;
-    int longest_idx = 0;
-    double longest_length = -1.0;
-    for (int j = 0; j < segment_count; ++j) {
-        const double ratio = segment_arc_lengths[j] / total_length;
-        const int allocated =
-            std::max(kHardMinActivePerSegment,
-                     static_cast<int>(
-                         std::round(static_cast<double>(base_total) * ratio)));
-        active_counts[j] = allocated;
-        remaining -= allocated;
-        if (segment_arc_lengths[j] > longest_length) {
-            longest_length = segment_arc_lengths[j];
-            longest_idx = j;
-        }
-    }
-    // 将舍入误差补给/扣除自最长段
-    active_counts[longest_idx] += remaining;
-    active_counts[longest_idx] =
-        std::max(kHardMinActivePerSegment, active_counts[longest_idx]);
-    return active_counts;
-}
-
-std::vector<TrajectoryPoint> AdaptiveResampler::resampleDegenerateSegment(
-    const AdaptiveResamplerSegmentInput& segment) const {
-    std::vector<TrajectoryPoint> result;
-    result.reserve(2);
-    result.push_back(segment.states.front());
-    result.push_back(segment.states.back());
-    return result;
-}
-
-double AdaptiveResampler::deltaToKappa(double delta, double wheelbase) const {
-    return std::tan(delta) / wheelbase;
 }
 
 std::vector<double> AdaptiveResampler::computeDensityFunction(
     const AdaptiveResamplerSegmentInput& segment,
     const VehicleParams& vehicle_params) const {
-    const auto n_points = segment.dense_points.size();
     std::vector<double> rho;
-    rho.reserve(n_points);
-    for (std::size_t i = 0; i < n_points; ++i) {
-        const double delta = segment.states[i].getDelta();
-        const double kappa = deltaToKappa(delta, vehicle_params.wheelbase);
-        double obs_density = 0.0;
-        // 多圆一致性：对挂载的全部子圆求和
+    rho.reserve(segment.states.size());
+    for (std::size_t i = 0; i < segment.states.size(); ++i) {
+        const double kappa =
+            std::tan(segment.states[i].getDelta()) / vehicle_params.wheelbase;
+        double obstacle = 0.0;
         for (const auto& circle : segment.dense_points[i].circles) {
-            const double intrusion =
+            const double gap =
                 std::max(0.0, config_.obstacle_density_margin - circle.dist);
-            obs_density += intrusion * intrusion;
+            obstacle += gap * gap;
         }
-        const double value = config_.density_w_base +
-                             config_.density_w_kappa * std::abs(kappa) +
-                             config_.density_w_obs * obs_density;
-        rho.push_back(value);
+        rho.push_back(config_.density_w_base +
+                      config_.density_w_kappa * std::abs(kappa) +
+                      config_.density_w_obs * obstacle);
     }
     return rho;
 }
 
 std::vector<double> AdaptiveResampler::integrateCdf(
     const std::vector<double>& s, const std::vector<double>& rho) const {
-    const auto n_points = s.size();
-    std::vector<double> cdf;
-    cdf.reserve(n_points);
-    cdf.push_back(0.0);
-    for (std::size_t i = 1; i < n_points; ++i) {
-        const double ds = s[i] - s[i - 1];
-        const double integrated = 0.5 * (rho[i] + rho[i - 1]) * ds;
-        cdf.push_back(cdf.back() + integrated);
+    std::vector<double> cdf(s.size(), 0.0);
+    for (std::size_t i = 1; i < s.size(); ++i) {
+        cdf[i] = cdf[i - 1] + 0.5 * (rho[i] + rho[i - 1]) * (s[i] - s[i - 1]);
     }
     return cdf;
 }
 
-double AdaptiveResampler::interpolateAngle(double a0, double a1,
-                                           double alpha) const {
-    const double diff = std::remainder(a1 - a0, 2.0 * PI);
-    return a0 + alpha * diff;
-}
-
-std::vector<TrajectoryPoint> AdaptiveResampler::extractSamplesByCdf(
-    const AdaptiveResamplerSegmentInput& segment, const std::vector<double>& s,
-    const std::vector<double>& cdf, int n_active,
-    std::vector<double>& sampled_s_out) const {
-    std::vector<TrajectoryPoint> sampled;
-    sampled.reserve(n_active);
-    sampled_s_out.clear();
-    sampled_s_out.reserve(n_active);
-    if (n_active <= 0) {
-        return sampled;
-    }
-    if (n_active == 1) {
-        sampled.push_back(segment.states.front());
-        sampled_s_out.push_back(s.front());
-        return sampled;
-    }
-    const double cdf_end = cdf.back();
-    if (cdf_end <= 0.0) {
-        // CDF 退化为 0 时直接线性插值
-        for (int k = 0; k < n_active; ++k) {
-            const double alpha =
-                static_cast<double>(k) / static_cast<double>(n_active - 1);
-            const std::size_t idx = static_cast<std::size_t>(std::round(
-                alpha * static_cast<double>(segment.states.size() - 1)));
-            sampled.push_back(segment.states[idx]);
-            sampled_s_out.push_back(s.front() + alpha * (s.back() - s.front()));
-        }
-        return sampled;
-    }
-    const double delta_cdf = cdf_end / static_cast<double>(n_active - 1);
-    for (int k = 0; k < n_active; ++k) {
-        const double target_cdf = static_cast<double>(k) * delta_cdf;
-        auto it = std::lower_bound(cdf.begin(), cdf.end(), target_cdf);
-        if (it == cdf.begin()) {
-            sampled.push_back(segment.states.front());
-            sampled_s_out.push_back(s.front());
-            continue;
-        }
-        if (it == cdf.end()) {
-            sampled.push_back(segment.states.back());
-            sampled_s_out.push_back(s.back());
-            continue;
-        }
-        const std::size_t right = static_cast<std::size_t>(it - cdf.begin());
-        const std::size_t left = right - 1;
-        const double denom = cdf[right] - cdf[left];
-        const double alpha =
-            (denom > 1e-12) ? ((target_cdf - cdf[left]) / denom) : 0.0;
-        const TrajectoryPoint& p_left = segment.states[left];
-        const TrajectoryPoint& p_right = segment.states[right];
-        TrajectoryPoint point;
-        point.x = p_left.x + alpha * (p_right.x - p_left.x);
-        point.y = p_left.y + alpha * (p_right.y - p_left.y);
-        point.theta = interpolateAngle(p_left.theta, p_right.theta, alpha);
-        point.setV(p_left.getV() + alpha * (p_right.getV() - p_left.getV()));
-        point.setA(p_left.getA() + alpha * (p_right.getA() - p_left.getA()));
-        const double delta_left = p_left.getDelta();
-        const double delta_right = p_right.getDelta();
-        point.setDelta(interpolateAngle(delta_left, delta_right, alpha));
-        point.setDeltaDot(p_left.getDeltaDot() +
-                          alpha *
-                              (p_right.getDeltaDot() - p_left.getDeltaDot()));
-        sampled.push_back(point);
-        sampled_s_out.push_back(s[left] + alpha * (s[right] - s[left]));
-    }
-    return sampled;
-}
-
-void AdaptiveResampler::recoverSegmentTimeSteps(
-    const std::vector<TrajectoryPoint>& sampled_points,
-    const std::vector<double>& sampled_s,
-    std::vector<double>& delta_t_out) const {
-    const auto n_sampled = sampled_points.size();
-    if (n_sampled < 2) {
-        return;
-    }
-    delta_t_out.reserve(n_sampled - 1);
-    for (std::size_t k = 0; k + 1 < n_sampled; ++k) {
-        const double ds = sampled_s[k + 1] - sampled_s[k];
-        const double denom =
-            std::max(std::abs(sampled_points[k].getV()) +
-                         std::abs(sampled_points[k + 1].getV()),
-                     config_.time_reintegration_epsilon);
-        delta_t_out.push_back(2.0 * ds / denom);
-    }
-}
-
-std::vector<TrajectoryPoint> AdaptiveResampler::resampleSegmentByDensity(
-    const AdaptiveResamplerSegmentInput& segment, int n_active,
-    const VehicleParams& vehicle_params,
-    std::vector<double>& sampled_s_out) const {
-    const auto n_points = segment.dense_points.size();
+AdaptiveResamplerResult AdaptiveResampler::sampleMotion(
+    const AdaptiveResamplerSegmentInput& segment, int count,
+    const VehicleParams& vehicle) const {
+    const auto& states = segment.states;
+    const int sign = segment.direction == Direction::FORWARD ? 1 : -1;
+    const std::size_t last = states.size() - 1;
     std::vector<double> s;
-    s.reserve(n_points);
-    for (const auto& dpd : segment.dense_points) {
-        s.push_back(dpd.s);
+    s.reserve(states.size());
+    for (const auto& dense : segment.dense_points) {
+        s.push_back(dense.s);
     }
-    const auto rho = computeDensityFunction(segment, vehicle_params);
-    const auto cdf = integrateCdf(s, rho);
-    auto sampled =
-        extractSamplesByCdf(segment, s, cdf, n_active, sampled_s_out);
-    return sampled;
-}
-
-AdaptiveResampler::SteerPaddingSegment
-AdaptiveResampler::buildSteerPaddingSegment(const TrajectoryPoint& anchor,
-                                            double delta_start,
-                                            double delta_end,
-                                            double steer_safe_rate,
-                                            double delta_t_min) const {
-    SteerPaddingSegment padding;
-    const double raw_delta = std::remainder(delta_end - delta_start, 2.0 * PI);
-    const double delta_delta = std::abs(raw_delta);
-    if (delta_delta <= config_.steer_padding_epsilon) {
-        return padding;
+    const double length = s.back() - s.front();
+    const bool at_rest =
+        states.front().getV() == 0.0 && states.back().getV() == 0.0;
+    const bool short_leg =
+        at_rest &&
+        (last < 3 || (segment.times.empty() &&
+                      length < config_.min_segment_arc_length_for_degradation));
+    // 极短段必须输出三个跃度相位，不能只保留两个静止端点。
+    RestMotion motion{length, 0.0};
+    if (short_leg) {
+        count = MIN_MOTION_POINTS;
+        if (segment.times.empty()) {
+            // 手工输入缺少逐点限速，保守取两挡默认限速中的较小值。
+            constexpr SpeedProfilePlannerConfig DEFAULT_SPEED{};
+            constexpr double LIMIT = std::min(DEFAULT_SPEED.max_v_forward,
+                                              DEFAULT_SPEED.max_v_reverse);
+            motion =
+                RestMotion::Build(length, LIMIT, vehicle, config_.max_jerk);
+        } else {
+            // 管线已按实际速度上限规划，三个相位的时长比为1:2:1。
+            motion.h = (segment.times.back() - segment.times.front()) / 4.0;
+        }
     }
-    const double t_steer = delta_delta / steer_safe_rate;
-    // n_pad 为时间步数，至少为 1；当 t_steer 很小时也保证至少 1 步
-    int n_pad = kMinPaddingCount;
-    if (delta_t_min > 1e-12 && t_steer > delta_t_min) {
-        n_pad = static_cast<int>(std::ceil(t_steer / delta_t_min));
-        n_pad = std::max(kMinPaddingCount, n_pad);
+    // 固定两端常跃度区间，内部再按等信息量采样。
+    const bool timed = !segment.times.empty() && !short_leg;
+    const std::size_t first_inner =
+        timed && states.front().getV() == 0.0 ? 1 : 0;
+    const std::size_t last_inner =
+        timed && states.back().getV() == 0.0 ? last - 1 : last;
+    if (first_inner >= last_inner) {
+        return Failure("No interior motion interval");
     }
-    const double delta_t_pad = t_steer / static_cast<double>(n_pad);
-    const int sign = (raw_delta >= 0.0) ? 1 : -1;
-    // n_pad 个时间步把 [delta_start, delta_end] 分成 n_pad 段，
-    // 内部过渡点数量为 n_pad - 1，前后端点分别由相邻常规段端点承载，
-    // 避免输出序列中出现完全重复的状态点。
-    const int n_internal_points = std::max(0, n_pad - 1);
-    padding.points.reserve(n_internal_points);
-    padding.delta_t.reserve(n_pad);
-    for (int i = 0; i < n_internal_points; ++i) {
-        const double alpha =
-            static_cast<double>(i + 1) / static_cast<double>(n_pad);
-        TrajectoryPoint point(anchor.x, anchor.y, anchor.theta);
-        point.setV(0.0);
-        point.setA(0.0);
-        point.setDelta(interpolateAngle(delta_start, delta_end, alpha));
-        point.setDeltaDot(static_cast<double>(sign) * steer_safe_rate);
-        padding.points.push_back(point);
-    }
-    for (int i = 0; i < n_pad; ++i) {
-        padding.delta_t.push_back(delta_t_pad);
-    }
-    padding.pad_count = n_pad;
-    padding.delta_start = delta_start;
-    padding.delta_end = delta_end;
-    return padding;
-}
-
-AdaptiveResampler::SteerPaddingSegment
-AdaptiveResampler::buildCuspPaddingIfNeeded(const TrajectoryPoint& end_prev,
-                                            const TrajectoryPoint& start_next,
-                                            double steer_safe_rate,
-                                            double delta_t_min) const {
-    return buildSteerPaddingSegment(start_next, end_prev.getDelta(),
-                                    start_next.getDelta(), steer_safe_rate,
-                                    delta_t_min);
-}
-
-AdaptiveResampler::SteerPaddingSegment
-AdaptiveResampler::buildStartPaddingIfNeeded(const TrajectoryPoint& first_point,
-                                             double initial_steer_angle,
-                                             double steer_safe_rate,
-                                             double delta_t_min) const {
-    return buildSteerPaddingSegment(first_point, initial_steer_angle,
-                                    first_point.getDelta(), steer_safe_rate,
-                                    delta_t_min);
-}
-
-AdaptiveResamplerResult AdaptiveResampler::assembleFinalTrajectory(
-    std::vector<std::vector<TrajectoryPoint>>& segment_points,
-    std::vector<std::vector<double>>& segment_delta_t,
-    std::vector<SteerPaddingSegment>& cusp_paddings,
-    SteerPaddingSegment& start_padding) const {
-    AdaptiveResamplerResult result;
-    result.success = true;
-    result.points.reserve(config_.n_max_pool);
-    result.delta_t.reserve(config_.n_max_pool);
-    const int segment_count = static_cast<int>(segment_points.size());
-    // 起始对齐补丁放在段 0 之前；其内部点连接 virtual initial_steer_angle
-    // 与段 0 第一点。由于虚拟前驱不在输出序列中，第一条 delta_t 连接的是
-    // 虚拟点 → 第一个内部点，应丢弃，否则 delta_t 会比 points 多 1。
-    if (!start_padding.points.empty()) {
-        result.points.insert(result.points.end(), start_padding.points.begin(),
-                             start_padding.points.end());
-        // n_pad >= 2 时 delta_t 至少有 2 条；跳过第一条（虚拟→内部）后，
-        // 剩余 delta_t 正好与内部点 + 段 0 第一点构成连续区间。
-        result.delta_t.insert(result.delta_t.end(),
-                              start_padding.delta_t.begin() + 1,
-                              start_padding.delta_t.end());
-    }
-    for (int j = 0; j < segment_count; ++j) {
-        result.points.insert(result.points.end(), segment_points[j].begin(),
-                             segment_points[j].end());
-        result.delta_t.insert(result.delta_t.end(), segment_delta_t[j].begin(),
-                              segment_delta_t[j].end());
-        if (j + 1 < segment_count) {
-            if (!cusp_paddings[j].points.empty()) {
-                // 段间换挡补丁：n_pad 条 delta_t 连接"前一段终点 -> 内部点 ->
-                // 下一段起点"，内部点 n_pad-1 个。
-                result.points.insert(result.points.end(),
-                                     cusp_paddings[j].points.begin(),
-                                     cusp_paddings[j].points.end());
-                result.delta_t.insert(result.delta_t.end(),
-                                      cusp_paddings[j].delta_t.begin(),
-                                      cusp_paddings[j].delta_t.end());
-            } else {
-                // 相邻常规段空间连续（真实泊车数据段间共享换挡点）时，
-                // 需要补一条连接 delta_t，否则最终 delta_t.size() 会比
-                // points.size() - 1 少 segment_count - 1。
-                const auto& p0 = segment_points[j].back();
-                const auto& p1 = segment_points[j + 1].front();
-                constexpr double kSegmentConnectionEpsilon = 1e-3;
-                const double gap = std::hypot(p1.x - p0.x, p1.y - p0.y);
-                if (gap < kSegmentConnectionEpsilon) {
-                    const double v_avg =
-                        0.5 * (std::abs(p0.getV()) + std::abs(p1.getV()));
-                    constexpr double kMinConnectSpeed = 1e-3;
-                    const double dt = (v_avg > kMinConnectSpeed)
-                                          ? gap / v_avg
-                                          : kFallbackDeltaTMin;
-                    result.delta_t.push_back(dt);
-                }
+    if (timed) {
+        for (std::size_t i = first_inner; i <= last_inner; ++i) {
+            if (states[i].getV() == 0.0) {
+                return Failure("Unexpected stop inside driving segment");
             }
         }
     }
-    result.final_dimension = static_cast<int>(result.points.size());
-    result.status_msg =
-        "OK: final dimension = " + std::to_string(result.final_dimension);
+    auto cdf =
+        this->integrateCdf(s, this->computeDensityFunction(segment, vehicle));
+    if (!std::isfinite(cdf.back())) {
+        return Failure("Invalid cumulative density");
+    }
+    if (short_leg || cdf[last_inner] <= cdf[first_inner]) {
+        cdf = s;
+    }
+    AdaptiveResamplerResult result;
+    result.points.reserve(count);
+    result.delta_t.reserve(count - 1);
+    double previous_time = 0.0;
+    double previous_s = s.front();
+    const int begin = static_cast<int>(first_inner);
+    const int end = count - 1 - static_cast<int>(last - last_inner);
+    for (int k = 0; k < count; ++k) {
+        // 首末和起停边界按原索引取值，避免平台和舍入吞掉端点。
+        std::size_t right = k <= begin ? static_cast<std::size_t>(k) : last;
+        if (k == end) {
+            right = last_inner;
+        }
+        std::size_t left = right;
+        double ratio = 0.0;
+        if (begin < k && k < end) {
+            const double fraction =
+                short_leg ? (k == 1 ? 1.0 : 11.0) / 12.0
+                          : static_cast<double>(k - begin) / (end - begin);
+            const double target =
+                cdf[first_inner] +
+                fraction * (cdf[last_inner] - cdf[first_inner]);
+            const auto it =
+                std::lower_bound(cdf.begin() + first_inner + 1,
+                                 cdf.begin() + last_inner + 1, target);
+            right = std::min(last_inner,
+                             static_cast<std::size_t>(it - cdf.begin()));
+            left = right - 1;
+            const double width = cdf[right] - cdf[left];
+            if (!(width > 0.0)) {
+                return Failure("Unresolved sampling density");
+            }
+            ratio = std::clamp((target - cdf[left]) / width, 0.0, 1.0);
+        }
+        auto point = Interpolate(states[left], states[right], ratio);
+        const double position = s[left] + ratio * (s[right] - s[left]);
+        double time = 0.0;
+        if (short_leg) {
+            double speed = 0.0;
+            double acceleration = 0.0;
+            motion.evaluate(position - s.front(), time, speed, acceleration);
+            point.setV(sign * speed);
+            point.setA(sign * acceleration);
+        } else if (timed && left == right) {
+            time = segment.times[left];
+        } else if (timed) {
+            // 在密集区间内线性插值速度平方，按平均速率恢复局部时刻。
+            const double v0 = states[left].getV();
+            const double v1 = states[right].getV();
+            const double speed =
+                std::sqrt((1.0 - ratio) * v0 * v0 + ratio * v1 * v1);
+            point.setV(sign * speed);
+            const double fraction =
+                ratio * (std::abs(v0) + std::abs(v1)) / (std::abs(v0) + speed);
+            time = segment.times[left] +
+                   fraction * (segment.times[right] - segment.times[left]);
+        } else if (k > 0) {
+            // 手工输入只提供空间样本时按区间平均速率计时。
+            const double sum =
+                std::abs(point.getV()) + std::abs(result.points.back().getV());
+            if (sum == 0.0) {
+                return Failure("No motion over positive distance");
+            }
+            time = previous_time + 2.0 * (position - previous_s) / sum;
+        }
+        if (k > 0) {
+            const double dt = time - previous_time;
+            if (!(position > previous_s) || !(dt > 0.0) || !std::isfinite(dt)) {
+                return Failure("Non-increasing motion grid");
+            }
+            result.delta_t.push_back(dt);
+        }
+        previous_time = time;
+        previous_s = position;
+        result.points.push_back(point);
+    }
+    result.success = true;
     return result;
 }
 
-AdaptiveResamplerResult AdaptiveResampler::enforceDimensionLimit(
-    std::vector<std::vector<TrajectoryPoint>>& segment_points,
-    std::vector<std::vector<double>>& segment_delta_t,
-    const std::vector<AdaptiveResamplerSegmentInput>& segments,
-    const VehicleParams& vehicle_params,
-    std::vector<SteerPaddingSegment>& cusp_paddings,
-    SteerPaddingSegment& start_padding,
-    const std::vector<int>& active_points) const {
-    AdaptiveResamplerResult result;
-    result.success = true;
-    // 计算补丁内部点总数
-    auto countPaddingPoints = [&]() {
-        int total = static_cast<int>(start_padding.points.size());
-        for (const auto& pad : cusp_paddings) {
-            total += static_cast<int>(pad.points.size());
+// 相位边界全部保留，使每步常角加速度与状态差分完全一致。
+AdaptiveResamplerResult AdaptiveResampler::sampleStop(
+    const TrajectoryPoint& start, double target, bool shift,
+    double rate) const {
+    AdaptiveResamplerResult stop;
+    stop.points.reserve(5);
+    stop.delta_t.reserve(4);
+    stop.points.push_back(start);
+    const double turn = target - start.getDelta();
+    const double wait = shift ? config_.shift_duration : 0.0;
+    if (turn != 0.0 && !config_.allow_stationary_steering) {
+        return Failure("Stationary steering disabled: unequal boundary angles");
+    }
+    // 每相位末状态由角速度梯形积分，不修改车身运动状态。
+    auto append = [&stop](double duration, double omega) {
+        if (duration <= 0.0) {
+            return;
         }
-        return total;
+        auto point = stop.points.back();
+        point.setDelta(point.getDelta() +
+                       0.5 * duration * (point.getDeltaDot() + omega));
+        point.setDeltaDot(omega);
+        stop.points.push_back(point);
+        stop.delta_t.push_back(duration);
     };
-    int padding_total = countPaddingPoints();
-    std::vector<int> adjusted_active = active_points;
-    // 一级兜底：丢弃 Margin 富余，压缩常规段到 N_max_pool - padding_total
-    int available_for_regular = config_.n_max_pool - padding_total;
-    int regular_total = 0;
-    for (const auto count : adjusted_active) {
-        regular_total += count;
+    if (!config_.parallel_shift) {
+        append(wait, 0.0);
     }
-    if (regular_total > available_for_regular) {
-        const int deficit = regular_total - available_for_regular;
-        std::vector<double> arc_lengths;
-        arc_lengths.reserve(segments.size());
-        for (const auto& seg : segments) {
-            arc_lengths.push_back(computeSegmentArcLength(seg));
+    double duration = 0.0;
+    if (turn != 0.0) {
+        const double limit = config_.max_steer_angular_accel;
+        const double peak = std::min(rate, std::sqrt(std::abs(turn) * limit));
+        const double ramp = peak / limit;
+        // 先按角度判断能否达到限速，避免三角形相减产生伪匀速步。
+        const double cruise =
+            std::max(0.0, std::abs(turn) - rate * rate / limit) / rate;
+        duration = 2.0 * ramp + cruise;
+        if (!std::isfinite(duration) || ramp <= 0.0) {
+            return Failure("Invalid steering duration");
         }
-        const int min_regular_total =
-            static_cast<int>(segments.size()) * kHardMinActivePerSegment;
-        int target_regular_total =
-            std::max(min_regular_total, regular_total - deficit);
-        adjusted_active =
-            distributeActivePoints(arc_lengths, target_regular_total);
-        // 重新生成常规段
-        for (std::size_t j = 0; j < segments.size(); ++j) {
-            std::vector<double> sampled_s;
-            if (arc_lengths[j] <
-                config_.min_segment_arc_length_for_degradation) {
-                segment_points[j] = resampleDegenerateSegment(segments[j]);
-            } else {
-                segment_points[j] = resampleSegmentByDensity(
-                    segments[j], adjusted_active[j], vehicle_params, sampled_s);
-            }
-            if (segment_points[j].size() == 2) {
-                // 退化段按端点 s 线性分配
-                sampled_s = {segments[j].dense_points.front().s,
-                             segments[j].dense_points.back().s};
-            }
-            segment_delta_t[j].clear();
-            recoverSegmentTimeSteps(segment_points[j], sampled_s,
-                                    segment_delta_t[j]);
-        }
-        regular_total = 0;
-        for (const auto count : adjusted_active) {
-            regular_total += count;
-        }
+        const double omega = std::copysign(peak, turn);
+        append(ramp, omega);
+        append(cruise, omega);
+        append(ramp, 0.0);
+        stop.points.back().setDelta(target);
     }
-    // 二级兜底：时间域动态压缩，循环减少补丁段点数直到满足维度限制。
-    // 实现策略：保持转向总角度不变，等效放大单步物理时长（即放宽角速度
-    // 假设），通过增大 delta_t_min 使 buildSteerPaddingSegment 重新计算的
-    // n_pad 线性减少，从而将补丁内部点总数压入剩余额度。
-    constexpr int kMaxCompressionIterations = 10;
-    const double original_steer_rate =
-        config_.steer_safe_rate_ratio * vehicle_params.max_steer_rate;
-    for (int iteration = 0; iteration < kMaxCompressionIterations;
-         ++iteration) {
-        padding_total = countPaddingPoints();
-        available_for_regular = config_.n_max_pool - padding_total;
-        if (regular_total <= available_for_regular) {
-            break;
-        }
-        const int min_regular_total =
-            static_cast<int>(segments.size()) * kHardMinActivePerSegment;
-        const int max_padding_allowed = config_.n_max_pool - min_regular_total;
-        int current_padding = padding_total;
-        double compression_ratio = 1.0;
-        if (max_padding_allowed > 0 && current_padding > max_padding_allowed) {
-            compression_ratio = static_cast<double>(current_padding) /
-                                static_cast<double>(max_padding_allowed);
-        }
-        // 压缩起始补丁：使用段 0 第一点作为 anchor，保留原始 delta 端点
-        if (!start_padding.points.empty()) {
-            const double new_delta_t_min =
-                start_padding.delta_t.front() * compression_ratio;
-            start_padding = buildSteerPaddingSegment(
-                segment_points.front().front(), start_padding.delta_start,
-                start_padding.delta_end, original_steer_rate, new_delta_t_min);
-        }
-        // 压缩换挡补丁：使用段 j+1 第一点作为 anchor，保留原始 delta 端点
-        for (std::size_t j = 0; j < cusp_paddings.size(); ++j) {
-            if (cusp_paddings[j].points.empty()) {
-                continue;
-            }
-            const double new_delta_t_min =
-                cusp_paddings[j].delta_t.front() * compression_ratio;
-            cusp_paddings[j] = buildSteerPaddingSegment(
-                segment_points[j + 1].front(), cusp_paddings[j].delta_start,
-                cusp_paddings[j].delta_end, original_steer_rate,
-                new_delta_t_min);
-        }
+    if (config_.parallel_shift && wait - duration > 1e-12) {
+        append(wait - duration, 0.0);
     }
-    result = assembleFinalTrajectory(segment_points, segment_delta_t,
-                                     cusp_paddings, start_padding);
-    return result;
+    stop.success = true;
+    return stop;
 }
 
 AdaptiveResamplerResult AdaptiveResampler::resample(
     const std::vector<AdaptiveResamplerSegmentInput>& segments,
     const VehicleParams& vehicle_params, double initial_steer_angle) const {
-    validateInputs(segments, vehicle_params);
-    const double steer_safe_rate =
-        config_.steer_safe_rate_ratio * vehicle_params.max_steer_rate;
-    // 计算每段弧长
-    std::vector<double> arc_lengths;
-    arc_lengths.reserve(segments.size());
-    for (const auto& seg : segments) {
-        arc_lengths.push_back(computeSegmentArcLength(seg));
+    this->validateInputs(segments, vehicle_params);
+    const double angle = vehicle_params.max_steer_angle;
+    const double rate =
+        std::min(config_.steer_rate_limit, vehicle_params.max_steer_rate);
+    if (!std::isfinite(initial_steer_angle) ||
+        std::abs(initial_steer_angle) > angle) {
+        return Failure("Invalid initial steering angle");
     }
-    const double total_arc_length =
-        std::accumulate(arc_lengths.begin(), arc_lengths.end(), 0.0);
-    const int base_total = computeBaseTotalDimension(
-        total_arc_length, static_cast<int>(segments.size()));
-    std::vector<int> active_points =
-        distributeActivePoints(arc_lengths, base_total);
-    // 逐段重采样
-    std::vector<std::vector<TrajectoryPoint>> segment_points(segments.size());
-    std::vector<std::vector<double>> segment_delta_t(segments.size());
-    for (std::size_t j = 0; j < segments.size(); ++j) {
-        std::vector<double> sampled_s;
-        if (arc_lengths[j] < config_.min_segment_arc_length_for_degradation) {
-            segment_points[j] = resampleDegenerateSegment(segments[j]);
-            sampled_s = {segments[j].dense_points.front().s,
-                         segments[j].dense_points.back().s};
-        } else {
-            segment_points[j] = resampleSegmentByDensity(
-                segments[j], active_points[j], vehicle_params, sampled_s);
+    // 几何反演可能超出执行器能力。保留原始诊断，参考独立投影到限位。
+    const auto bounded = [angle, rate](TrajectoryPoint point) {
+        const double delta = std::clamp(point.getDelta(), -angle, angle);
+        const double omega = std::clamp(point.getDeltaDot(), -rate, rate);
+        point.setDeltaDot(delta == point.getDelta() ? omega : 0.0);
+        point.setDelta(delta);
+        return point;
+    };
+    auto initial = bounded(segments.front().states.front());
+    initial.setDelta(initial_steer_angle);
+    std::vector<double> lengths;
+    std::vector<AdaptiveResamplerResult> stops;
+    lengths.reserve(segments.size());
+    stops.reserve(segments.size());
+    std::size_t required = 1;
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        const auto& leg = segments[i];
+        const auto left =
+            i == 0 ? initial : bounded(segments[i - 1].states.back());
+        const auto right = bounded(leg.states.front());
+        const bool shift = i > 0 && segments[i - 1].direction != leg.direction;
+        const std::string location = " at segment " + std::to_string(i);
+        if (!SamePose(left, right)) {
+            return Failure("Disconnected pose" + location);
         }
-        recoverSegmentTimeSteps(segment_points[j], sampled_s,
-                                segment_delta_t[j]);
+        // 行驶中不插入停车参考，初始转角保留量测值。
+        const bool moving_start = i == 0 && left.getV() != 0.0;
+        // 对数值舍入造成的残差直接沿用左端角，避免伪打轮。
+        const bool hold = std::abs(right.getDelta() - left.getDelta()) <=
+                          HOLD_ANGLE_TOLERANCE;
+        const double target =
+            moving_start || hold ? left.getDelta() : right.getDelta();
+        if (left.getV() != right.getV() || left.getA() != right.getA() ||
+            left.getDeltaDot() != right.getDeltaDot()) {
+            return Failure("Disconnected state" + location);
+        }
+        if ((shift || target != left.getDelta()) &&
+            (left.getV() != 0.0 || left.getA() != 0.0 ||
+             left.getDeltaDot() != 0.0)) {
+            return Failure("Stationary action requires rest" + location);
+        }
+        auto stop = this->sampleStop(left, target, shift,
+                                     config_.steer_safe_rate_ratio * rate);
+        if (!stop.success) {
+            return Failure(stop.status_msg + location);
+        }
+        required += MIN_MOTION_POINTS - 1 + stop.delta_t.size();
+        stops.push_back(std::move(stop));
+        lengths.push_back(leg.dense_points.back().s -
+                          leg.dense_points.front().s);
     }
-    // 计算全局最小时间步长作为补丁段 delta_t_min 的参考。
-    // 原地打轮不需要高时间分辨率，因此设置独立下限避免 n_pad 过度膨胀。
-    constexpr double kSteerPaddingDeltaTMin = 0.05;
-    double delta_t_min = kFallbackDeltaTMin;
-    for (const auto& dt_vec : segment_delta_t) {
-        for (const double dt : dt_vec) {
-            if (dt > 1e-12 && dt < delta_t_min) {
-                delta_t_min = dt;
+    const auto budget = static_cast<std::size_t>(config_.n_max_pool);
+    if (required > budget) {
+        return Failure("n_max_pool insufficient: need " +
+                       std::to_string(required));
+    }
+    if (!std::isfinite(std::accumulate(lengths.begin(), lengths.end(), 0.0))) {
+        return Failure("Non-finite path length");
+    }
+    const int available = static_cast<int>(budget - required +
+                                           MIN_MOTION_POINTS * segments.size());
+    const auto counts = Allocate(lengths, available, config_);
+    std::size_t extra =
+        budget - required -
+        (std::accumulate(counts.begin(), counts.end(), std::size_t{0}) -
+         MIN_MOTION_POINTS * segments.size());
+    AdaptiveResamplerResult result;
+    // 按实际需求预留，配置的上限可能远大于本次网格。
+    std::size_t capacity = budget - extra;
+    constexpr double CRUISE_STEP = 0.5;
+    for (const auto& stop : stops) {
+        for (double dt : stop.delta_t) {
+            capacity += static_cast<std::size_t>(std::min<double>(
+                budget - capacity, std::ceil(dt / CRUISE_STEP) - 1));
+        }
+    }
+    result.points.reserve(capacity);
+    result.delta_t.reserve(capacity - 1);
+    result.interval_directions.reserve(capacity - 1);
+    result.points.push_back(initial);
+    // 所有区间仅追加右端状态，首态与共用端点不会遗漏或重复。
+    auto append = [&result](const TrajectoryPoint& point, double dt,
+                            int direction) {
+        result.points.push_back(point);
+        result.delta_t.push_back(dt);
+        result.interval_directions.push_back(direction);
+    };
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        const auto& stop = stops[i];
+        for (std::size_t k = 0; k < stop.delta_t.size(); ++k) {
+            const auto& left = stop.points[k];
+            const auto& right = stop.points[k + 1];
+            const double dt = stop.delta_t[k];
+            // 只在预算允许时细分匀速打轮相位，保留完整时长。
+            std::size_t parts = 1;
+            if (left.getDeltaDot() == right.getDeltaDot() &&
+                left.getDeltaDot() != 0.0) {
+                parts = static_cast<std::size_t>(
+                    std::min<double>(1 + extra, std::ceil(dt / CRUISE_STEP)));
+                extra -= parts - 1;
+            }
+            for (std::size_t j = 1; j <= parts; ++j) {
+                append(Interpolate(left, right, static_cast<double>(j) / parts),
+                       dt / parts, 0);
             }
         }
+        const auto& leg = segments[i];
+        auto motion = this->sampleMotion(leg, counts[i], vehicle_params);
+        if (!motion.success) {
+            return Failure(motion.status_msg + " at segment " +
+                           std::to_string(i));
+        }
+        const int sign = leg.direction == Direction::FORWARD ? 1 : -1;
+        for (std::size_t k = 0; k < motion.delta_t.size(); ++k) {
+            append(bounded(motion.points[k + 1]), motion.delta_t[k], sign);
+        }
     }
-    delta_t_min = std::max(delta_t_min, kSteerPaddingDeltaTMin);
-    // 评估段间换挡补丁
-    std::vector<SteerPaddingSegment> cusp_paddings;
-    cusp_paddings.reserve(segments.size() - 1);
-    for (std::size_t j = 0; j + 1 < segments.size(); ++j) {
-        cusp_paddings.push_back(buildCuspPaddingIfNeeded(
-            segment_points[j].back(), segment_points[j + 1].front(),
-            steer_safe_rate, delta_t_min));
+    // 单独为正的浮点时长也可能在累加时消失。
+    double elapsed = 0.0;
+    for (double dt : result.delta_t) {
+        if (!(elapsed + dt > elapsed) || !std::isfinite(elapsed + dt)) {
+            return Failure("Non-increasing cumulative time");
+        }
+        elapsed += dt;
     }
-    // 评估起始转向对齐补丁
-    SteerPaddingSegment start_padding = buildStartPaddingIfNeeded(
-        segment_points[0].front(), initial_steer_angle, steer_safe_rate,
-        delta_t_min);
-    // 维度最终锁死
-    auto result = enforceDimensionLimit(segment_points, segment_delta_t,
-                                        segments, vehicle_params, cusp_paddings,
-                                        start_padding, active_points);
-    if (result.final_dimension > config_.n_max_pool) {
-        result.success = false;
-        result.status_msg = "Failed: final dimension " +
-                            std::to_string(result.final_dimension) +
-                            " exceeds n_max_pool " +
-                            std::to_string(config_.n_max_pool);
-    }
+    result.success = true;
+    result.final_dimension = static_cast<int>(result.points.size());
+    result.status_msg = "OK";
     return result;
 }
 }  // namespace apa_post_processor

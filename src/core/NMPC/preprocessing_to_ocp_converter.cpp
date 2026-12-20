@@ -8,6 +8,8 @@
 #include <string>
 
 #include "bicycle_model_jerk.h"
+#include "interval_constraint.h"
+#include "running_cost.h"
 
 namespace apa_post_processor {
 namespace {
@@ -20,19 +22,18 @@ constexpr int kMinStepsPerSegment = 1;
 PreprocessingToOcpConverter::PreprocessingToOcpConverter(
     const VehicleParams& vehicle_params, const PathToOcpConfig& config)
     : vehicle_params_(vehicle_params), config_(config) {
-    if (vehicle_params_.wheelbase <= 0.0 ||
-        vehicle_params_.max_steer_angle <= 0.0) {
-        throw std::invalid_argument(
-            "PreprocessingToOcpConverter: vehicle_params must have positive "
-            "wheelbase and max_steer_angle!!!");
+    for (double limit :
+         {vehicle_params_.wheelbase, vehicle_params_.max_steer_angle,
+          config_.max_jerk, config_.max_steer_angular_accel,
+          config_.steer_rate_limit, config_.accel_limit, config_.max_speed,
+          config_.dt, config_.target_peak_speed, config_.pose_bound}) {
+        if (!std::isfinite(limit) || limit <= 0.0) {
+            throw std::invalid_argument("Invalid OCP limit");
+        }
     }
-    if (config_.dt <= 0.0 || config_.target_peak_speed <= 0.0 ||
-        config_.max_speed <= 0.0 || config_.accel_limit <= 0.0 ||
-        config_.steer_rate_limit <= 0.0 || config_.pose_bound <= 0.0 ||
+    if (!std::isfinite(config_.boundary_velocity_slack) ||
         config_.boundary_velocity_slack < 0.0) {
-        throw std::invalid_argument(
-            "PreprocessingToOcpConverter: config contains non-positive or "
-            "negative field that must be positive/non-negative!!!");
+        throw std::invalid_argument("Invalid velocity slack");
     }
 }
 
@@ -43,6 +44,9 @@ PreprocessingToOcpConverter::Result PreprocessingToOcpConverter::convert(
         throw std::invalid_argument(
             "PreprocessingToOcpConverter::convert: pipe_result.success is "
             "false, cannot build OCP from failed preprocessing output!!!");
+    }
+    if (original_path.empty()) {
+        throw std::invalid_argument("Missing input path");
     }
     if (pipe_result.z_ref.size() < 2U) {
         throw std::invalid_argument(
@@ -57,16 +61,75 @@ PreprocessingToOcpConverter::Result PreprocessingToOcpConverter::convert(
             std::to_string(pipe_result.delta_t.size()) +
             ") must equal z_ref size - 1 (" + std::to_string(n_steps) + ")!!!");
     }
+    double time = 0.0;
+    for (std::size_t i = 0; i < n_steps; ++i) {
+        const double dt = pipe_result.delta_t[i];
+        if (dt / BicycleModelJerk::MAX_STEP > BicycleModelJerk::MAX_SUBSTEPS) {
+            throw std::invalid_argument(
+                "Integration budget exceeded at interval " + std::to_string(i));
+        }
+        if (!std::isfinite(time + dt) || !(time + dt > time)) {
+            throw std::invalid_argument("Invalid OCP time step");
+        }
+        time += dt;
+    }
     for (const auto& pt : pipe_result.z_ref) {
         if (!pt.hasV() || !pt.hasDelta() || !pt.hasA() || !pt.hasDeltaDot()) {
             throw std::invalid_argument(
                 "PreprocessingToOcpConverter::convert: every z_ref point must "
                 "carry v/a/delta/delta_dot!!!");
         }
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) ||
+            !std::isfinite(pt.theta) || !std::isfinite(pt.getV()) ||
+            !std::isfinite(pt.getDelta()) || !std::isfinite(pt.getA()) ||
+            !std::isfinite(pt.getDeltaDot())) {
+            throw std::invalid_argument("Non-finite OCP state");
+        }
     }
-
-    const auto boundaries =
-        InferSegmentBoundaries(original_path, pipe_result.z_ref);
+    std::vector<SegmentBoundary> boundaries;
+    const auto& directions = pipe_result.interval_directions;
+    if (directions.empty()) {
+        // 仅兼容旧调用者构造的无标签输入。
+        boundaries = PreprocessingToOcpConverter::InferSegmentBoundaries(
+            original_path, pipe_result.z_ref);
+    } else {
+        if (directions.size() != n_steps) {
+            throw std::invalid_argument("Inconsistent interval labels");
+        }
+        boundaries.reserve(n_steps);
+        for (std::size_t i = 0; i < n_steps; ++i) {
+            const int sign = directions[i];
+            const auto& left = pipe_result.z_ref[i];
+            const auto& right = pipe_result.z_ref[i + 1];
+            if (sign == 0) {
+                if (left.getV() != 0.0 || right.getV() != 0.0 ||
+                    left.getA() != 0.0 || right.getA() != 0.0 ||
+                    std::hypot(left.x - right.x, left.y - right.y) > 1e-8 ||
+                    std::abs(std::remainder(left.theta - right.theta,
+                                            2.0 * PI)) > 1e-8) {
+                    throw std::invalid_argument(
+                        "Motion in stationary interval");
+                }
+                continue;
+            }
+            if ((sign != 1 && sign != -1) || sign * left.getV() < 0.0 ||
+                sign * right.getV() < 0.0) {
+                throw std::invalid_argument("Inconsistent motion direction");
+            }
+            // 以首个反向运动区间为新段起点，停车不增加方向段。
+            if (boundaries.empty() || boundaries.back().v_sign != sign) {
+                const int start = boundaries.empty() ? 0 : static_cast<int>(i);
+                if (!boundaries.empty()) {
+                    boundaries.back().end_idx = start;
+                }
+                boundaries.push_back({start, static_cast<int>(n_steps),
+                                      static_cast<double>(sign)});
+            }
+        }
+        if (boundaries.empty()) {
+            throw std::invalid_argument("No driving interval");
+        }
+    }
     {
         const auto& z_last = pipe_result.z_ref.back();
         const auto& goal = original_path.back();
@@ -82,57 +145,56 @@ PreprocessingToOcpConverter::Result PreprocessingToOcpConverter::convert(
     }
 
     Result result;
-    // 初始猜测按段顺序拼接；相邻段共享端点状态，除第一段外跳过每段起始点
+    result.interval_directions = directions;
     result.init_guess.x.reserve(n_points);
     result.init_guess.u.reserve(n_steps);
     int total_steps = 0;
-    bool first_segment = true;
-    for (std::size_t seg_idx = 0; seg_idx < boundaries.size(); ++seg_idx) {
-        const bool is_terminal = (seg_idx == boundaries.size() - 1);
-        const auto segment =
-            buildSegment(pipe_result, boundaries[seg_idx], is_terminal);
+    const auto& goal = original_path.back();
+    for (const auto& boundary : boundaries) {
+        const auto segment = this->buildSegment(pipe_result, boundary, goal);
         result.ocp.addSegment(segment);
         total_steps += segment.N;
-        const auto& boundary = boundaries[seg_idx];
-        const int x_start =
-            first_segment ? boundary.start_idx : boundary.start_idx + 1;
-        for (int i = x_start; i <= boundary.end_idx; ++i) {
-            const auto& pt = pipe_result.z_ref[static_cast<std::size_t>(i)];
-            // 状态增广：a、delta_dot 初始猜测从微分平坦参考值取，夹紧到物理 box
-            const double a_guess = std::clamp(pt.getA(), -config_.accel_limit,
-                                              config_.accel_limit);
-            const double ddelta_guess =
-                std::clamp(pt.getDeltaDot(), -config_.steer_rate_limit,
-                           config_.steer_rate_limit);
-            stc_SQP::Vector x(7);
-            x << pt.x, pt.y, pt.theta, pt.getV(), pt.getDelta(), a_guess,
-                ddelta_guess;
-            result.init_guess.x.push_back(std::move(x));
-        }
-        for (int i = boundary.start_idx; i < boundary.end_idx; ++i) {
-            const auto& pt = pipe_result.z_ref[static_cast<std::size_t>(i)];
-            const auto& pt_next =
-                pipe_result.z_ref[static_cast<std::size_t>(i + 1)];
-            const double dt_i =
-                pipe_result.delta_t[static_cast<std::size_t>(i)];
-            // 新控制量 [jerk, ddelta_dot] 的初始猜测：相邻 z_ref
-            // 差分近似，夹紧到物理 box
-            const double jerk_guess =
-                std::clamp((pt_next.getA() - pt.getA()) / dt_i,
-                           -config_.max_jerk, config_.max_jerk);
-            const double ddelta_dot_guess =
-                std::clamp((pt_next.getDeltaDot() - pt.getDeltaDot()) / dt_i,
-                           -config_.max_steer_angular_accel,
-                           config_.max_steer_angular_accel);
-            stc_SQP::Vector u(2);
-            u << jerk_guess, ddelta_dot_guess;
-            result.init_guess.u.push_back(std::move(u));
-        }
-        first_segment = false;
     }
-
-    // 截断静态走廊系数，使其行数与 OCP 总步数匹配。
-    TruncateCorridor(pipe_result, total_steps, result);
+    // 原始停车位姿不随样条端点漂移，末端转角沿用预处理建议。
+    auto& terminal = result.ocp.terminal.emplace();
+    terminal.p = stc_SQP::Vector::Zero(stc_SQP::STAGE_PARAM_DIM);
+    terminal.p(1) = goal.theta;
+    terminal.p(3) = goal.x;
+    terminal.p(4) = goal.y;
+    stc_SQP::Vector target(7), weights(7);
+    target << goal.x, goal.y, goal.theta, 0, pipe_result.z_ref.back().getDelta(), 0, 0;
+    weights << config_.terminal_position_weight, config_.terminal_position_weight,
+        config_.terminal_heading_weight, config_.terminal_speed_weight,
+        config_.terminal_steer_weight, 0, 0;
+    terminal.cost = std::make_shared<stc_SQP::QuadraticTrackingCost>(
+        target, weights.asDiagonal(), stc_SQP::Matrix(0, 0), 2);
+    // 在相邻段取交集之后再投影，控制初值只用投影后的状态。
+    const auto boxes = result.ocp.bounds();
+    for (std::size_t k = 0; k < n_points; ++k) {
+        const auto& point = pipe_result.z_ref[k];
+        const auto& box = boxes[k];
+        stc_SQP::Vector x(7);
+        x << point.x, point.y, point.theta, point.getV(), point.getDelta(),
+            point.getA(), point.getDeltaDot();
+        if (k == 0 && ((x.array() < box.x_min.array()).any() ||
+                       (x.array() > box.x_max.array()).any())) {
+            throw std::invalid_argument(
+                "Fixed initial state violates vehicle limits");
+        }
+        result.init_guess.x.emplace_back(
+            x.cwiseMax(box.x_min).cwiseMin(box.x_max));
+    }
+    for (std::size_t k = 0; k < n_steps; ++k) {
+        const auto& left = result.init_guess.x[k];
+        const auto& right = result.init_guess.x[k + 1];
+        const auto& box = boxes[k];
+        const stc_SQP::Vector rate =
+            (right.tail(2) - left.tail(2)) / pipe_result.delta_t[k];
+        result.init_guess.u.emplace_back(
+            rate.cwiseMax(box.u_min).cwiseMin(box.u_max));
+    }
+    PreprocessingToOcpConverter::TruncateCorridor(pipe_result, total_steps,
+                                                  result);
     return result;
 }
 
@@ -163,11 +225,13 @@ PreprocessingToOcpConverter::InferSegmentBoundaries(
         SegmentBoundary boundary;
         boundary.start_idx = 0;
         boundary.end_idx = n_points - 1;
-        boundary.v_sign = InferVSign(original_path, z_ref);
+        boundary.v_sign =
+            PreprocessingToOcpConverter::InferVSign(original_path, z_ref);
         return {boundary};
     }
 
     std::vector<SegmentBoundary> boundaries;
+    boundaries.reserve(z_ref.size());
     int current_sign = 0;
     int segment_start = 0;
     for (int i = 0; i < n_points; ++i) {
@@ -223,7 +287,7 @@ PreprocessingToOcpConverter::InferSegmentBoundaries(
 
 stc_SQP::StageSegment PreprocessingToOcpConverter::buildSegment(
     const PreprocessingPipelineResult& pipe_result,
-    const SegmentBoundary& boundary, bool is_terminal) const {
+    const SegmentBoundary& boundary, const Pose& goal) const {
     const int start = boundary.start_idx;
     const int end = boundary.end_idx;
     const int segment_steps = end - start;
@@ -254,18 +318,16 @@ stc_SQP::StageSegment PreprocessingToOcpConverter::buildSegment(
     constexpr int kNx = 7, kNu = 2;
     segment.x_min = stc_SQP::Vector::Constant(kNx, -config_.pose_bound);
     segment.x_max = stc_SQP::Vector::Constant(kNx, config_.pose_bound);
-    // 按 v_sign 单向压紧速度 box bound
-    segment.x_min(3) =
-        (v_sign > 0.0) ? -config_.boundary_velocity_slack : -config_.max_speed;
-    segment.x_max(3) =
-        (v_sign > 0.0) ? config_.max_speed : config_.boundary_velocity_slack;
-    segment.x_min(4) = -vehicle_params_.max_steer_angle;
-    segment.x_max(4) = vehicle_params_.max_steer_angle;
-    // a、ddelta 升级为状态后，原有控制量物理极限平移到状态 box bound
-    segment.x_min(5) = -config_.accel_limit;
-    segment.x_max(5) = config_.accel_limit;
-    segment.x_min(6) = -config_.steer_rate_limit;
-    segment.x_max(6) = config_.steer_rate_limit;
+    // 速度严格遵守挡位，倒车时车身加速度的上下界交换并取反。
+    const nmpc_motion::Limits limits(vehicle_params_, config_);
+    segment.x_min(3) = v_sign > 0 ? 0.0 : -limits.speed;
+    segment.x_max(3) = v_sign > 0 ? limits.speed : 0.0;
+    segment.x_min(4) = -limits.angle;
+    segment.x_max(4) = limits.angle;
+    segment.x_min(5) = v_sign > 0 ? -limits.braking : -limits.acceleration;
+    segment.x_max(5) = v_sign > 0 ? limits.acceleration : limits.braking;
+    segment.x_min(6) = -limits.rate;
+    segment.x_max(6) = limits.rate;
     // 新控制量 [jerk, ddelta_dot] 的物理极限
     segment.u_min = (stc_SQP::Vector(kNu) << -config_.max_jerk,
                      -config_.max_steer_angular_accel)
@@ -274,52 +336,56 @@ stc_SQP::StageSegment PreprocessingToOcpConverter::buildSegment(
                      config_.max_steer_angular_accel)
                         .finished();
 
-    // 代价函数：仅终端段使用强终端位置/航向权重，其余段仅跟踪速度/舵角，
-    // 与 PathToOcpConverter 的语义保持一致，避免多段同时争夺端点导致收敛困难。
-    stc_SQP::Matrix Q = stc_SQP::Matrix::Zero(kNx, kNx);
-    stc_SQP::Matrix R = stc_SQP::Matrix::Zero(kNu, kNu);
-    stc_SQP::Vector x_ref = stc_SQP::Vector::Zero(kNx);
-    // 全程目标牵引代价
-    const auto& global_target = pipe_result.z_ref.back();
-    x_ref(0) = global_target.x;
-    x_ref(1) = global_target.y;
-    x_ref(2) = global_target.theta;
-    Q(0, 0) = config_.global_target_position_weight;
-    Q(1, 1) = config_.global_target_position_weight;
-    Q(2, 2) = config_.global_target_heading_weight;
-    if (is_terminal) {
-        // 终端段在全程目标牵引之上叠加更强的终端跟踪权重（两者指向同一个目标
-        // 位姿，Q 对角项直接相加即可，无需额外的 x_ref 逻辑）。
-        Q(0, 0) += config_.terminal_position_weight;
-        Q(1, 1) += config_.terminal_position_weight;
-        Q(2, 2) += config_.terminal_heading_weight;
-        Q(3, 3) = config_.terminal_speed_weight;
-        Q(4, 4) = config_.terminal_steer_weight;
-        const auto& terminal_pt =
-            pipe_result.z_ref[static_cast<std::size_t>(end)];
-        x_ref(3) = terminal_pt.getV();
-        x_ref(4) = terminal_pt.getDelta();
-        // a、ddelta 的终端参考值取 0（车辆真正静止，呼应 4.3 节"终端静止约束
-        // a_N=0"），x_ref 默认已是 0，此处显式写出仅为可读性。
-    } else {
-        Q(3, 3) = config_.interior_speed_weight;
-        Q(4, 4) = config_.interior_steer_weight;
+    // 两端零速、零加速度与整步零跃度使停车区间内不产生位移。
+    segment.constraints.reserve(1);
+    segment.constraints.push_back(
+        std::make_shared<IntervalConstraint>(limits, v_sign));
+    segment.node_bounds.resize(segment_steps + 1);
+    const auto& labels = pipe_result.interval_directions;
+    const auto stopped = [&labels](int k) {
+        return k >= 0 && static_cast<std::size_t>(k) < labels.size() &&
+               labels[k] == 0;
+    };
+    for (int k = start; k <= end; ++k) {
+        auto& box = segment.node_bounds[k - start];
+        const bool arriving = stopped(k - 1), waiting = stopped(k);
+        const bool seam = (k == start && start > 0) || k == end;
+        if (arriving || waiting || seam) {
+            box.x_min = segment.x_min;
+            box.x_max = segment.x_max;
+            box.x_min(3) = box.x_max(3) = 0.0;
+            box.x_min(5) = box.x_max(5) = 0.0;
+            if (!(arriving && waiting)) {
+                box.x_min(6) = box.x_max(6) = 0.0;
+            }
+        }
+        if (k < end && waiting) {
+            box.u_min = segment.u_min;
+            box.u_max = segment.u_max;
+            box.u_min(0) = box.u_max(0) = 0.0;
+            const auto& left = pipe_result.z_ref[k];
+            const auto& right = pipe_result.z_ref[k + 1];
+            if (left.getDelta() == right.getDelta() &&
+                left.getDeltaDot() == 0.0 && right.getDeltaDot() == 0.0) {
+                // 纯换挡的保持角窗口不允许产生额外打轮动作。
+                box.x_min(6) = box.x_max(6) = 0.0;
+                box.u_min(1) = box.u_max(1) = 0.0;
+            }
+        }
     }
-    // J_effort（原控制效果代价）：a、ddelta 升级为状态后，其幅值惩罚自然变为
-    // 对这两个新状态分量的标准 Q 代价，语义与此前完全一致（惩罚幅值，非差分）。
-    // 对内部段与终端段统一生效，对应此前 R(0,0)/R(1,1) 恒定生效的位置。
-    Q(5, 5) = config_.control_effort_accel_weight;
-    Q(6, 6) = config_.control_effort_steer_rate_weight;
-    // J_smooth：对新控制量 jerk、ddelta_dot 施加标准 R
-    // 代价，等价于惩罚 (a_{k+1}-a_k)^2 类跨 stage 差分——这是 NMPC 求解本身
-    // 真正具备"顺滑消融冗余换挡"压力的核心机制，详见 docs/NMPC.md 6.6 节。
-    R(0, 0) = config_.smoothing_jerk_weight;
-    R(1, 1) = config_.smoothing_steer_accel_weight;
-    segment.cost = std::make_shared<stc_SQP::QuadraticTrackingCost>(
-        x_ref, Q, R, /*theta_idx=*/2);
 
-    // stage_params：填充局部步索引、参考航向、时间步长与参考位置，
-    // 供信赖域/终端状态约束读取。
+    // 全部运动段和停驻段使用同一过程密度。末段没有额外强牵引。
+    stc_SQP::Vector weights(kNx), control_weights(kNu), target(kNx);
+    target << goal.x, goal.y, goal.theta, 0, 0, 0, 0;
+    weights << config_.global_target_position_weight,
+        config_.global_target_position_weight, config_.global_target_heading_weight,
+        config_.interior_speed_weight, config_.interior_steer_weight,
+        config_.control_effort_accel_weight, config_.control_effort_steer_rate_weight;
+    control_weights << config_.smoothing_jerk_weight,
+        config_.smoothing_steer_accel_weight;
+    segment.cost = std::make_shared<RunningCost>(
+        std::make_shared<stc_SQP::QuadraticTrackingCost>(
+            target, weights.asDiagonal(), control_weights.asDiagonal(), 2));
     segment.stage_params.resize(static_cast<std::size_t>(segment_steps));
     for (int i = start; i < end; ++i) {
         stc_SQP::StageParameters sp;
@@ -329,6 +395,7 @@ stc_SQP::StageSegment PreprocessingToOcpConverter::buildSegment(
         sp.p(2) = pipe_result.delta_t[static_cast<std::size_t>(i)];
         sp.p(3) = pipe_result.z_ref[static_cast<std::size_t>(i)].x;
         sp.p(4) = pipe_result.z_ref[static_cast<std::size_t>(i)].y;
+        sp.p(5) = labels.empty() ? v_sign : labels[i];
         segment.stage_params[static_cast<std::size_t>(i - start)] =
             std::move(sp);
     }

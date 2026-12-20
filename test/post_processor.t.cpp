@@ -68,7 +68,7 @@ Path MakeSwitchbackPath() {
         path.addPoint(Pose(std::min(x, 5.0), 0.0, 0.0));
     }
     for (double x = 5.0; x >= 2.0 - EPSILON; x -= 0.1) {
-        path.addPoint(Pose(std::max(x, 2.0), 0.0, PI));
+        path.addPoint(Pose(std::max(x, 2.0), 0.0, 0.0));
     }
     return path;
 }
@@ -159,8 +159,7 @@ TEST(PostProcessorTest, ApplyRetryConfigFallsBackToLastValues) {
 // 测试：optimize 不泄漏配置修改
 // ============================================================
 
-// 默认参数下 NMPC
-// 失败（max_iter=0）会触发重试；调用方传入的配置对象应保持原值。
+// 禁用求解器时，参考必须独立通过复演，且调用配置保持不变。
 TEST(PostProcessorTest, DoesNotLeakConfigAfterRetry) {
     const auto vehicle_params = MakeVehicleParams();
     const auto footprint = MakeFootprintModel();
@@ -184,21 +183,20 @@ TEST(PostProcessorTest, DoesNotLeakConfigAfterRetry) {
     // 输入配置对象必须保持原值
     EXPECT_DOUBLE_EQ(nmpc_config.bspline.dense_step_dist, original_dense);
     EXPECT_DOUBLE_EQ(nmpc_config.resampler.nominal_step_s, original_nominal);
-    // NMPC 失败但预处理成功 → 直接回退到预处理轨迹（无需重试）。
-    // 重构后 PostProcessor 质量门已在 runSingleAttempt 中直接兜底，
-    // 不再走外层的 AdaptiveRetry 重试循环。
-    EXPECT_TRUE(result.success);
-    EXPECT_FALSE(result.optimized_path.empty());
-    EXPECT_NE(result.message.find("falling back"), std::string::npos);
+    EXPECT_FALSE(result.used_retry);
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.output_level, OutputLevel::kFallback);
+    EXPECT_TRUE(result.optimized_path.empty());
+    EXPECT_TRUE(result.optimized_trajectory.empty());
+    EXPECT_FALSE(result.nmpc_report.at("reference").at("passed"));
+    const auto& report = result.nmpc_report.at("sqp");
+    EXPECT_EQ(report.at("candidate"), "none");
+    EXPECT_EQ(report.at("stop"), "invalid_input");
+    EXPECT_TRUE(report.at("iterations").empty());
 }
 
-// 回归测试：NMPC 失败回退到预处理轨迹时，拓扑清洗必须同样应用到 fallback 路径。
-// 场景：2 段真实换挡（前进5m + 后退3m，航向反转180°），预处理管线会在换挡点注入
-// 零速转向补丁段；若 fallback 分支遗漏拓扑清洗（历史 bug），补丁段会被
-// Path::finalize() 按方向变化拆分成比输入更多的 maneuver，直接违反"机动段数
-// 不劣化"的验收要求。修复后 fallback 路径的机动段数不应超过输入路径。
-TEST(PostProcessorTest,
-     FallbackPathAppliesTopologyCleanupAndDoesNotInflateManeuverCount) {
+// 缺少有效控制复演的往返路径不能作为回退交付。
+TEST(PostProcessorTest, RejectsUnverifiedSwitchbackFallback) {
     const auto vehicle_params = MakeVehicleParams();
     const auto footprint = MakeFootprintModel();
     const auto esdf_map = MakeLargeEmptyEsdfMap();
@@ -210,12 +208,16 @@ TEST(PostProcessorTest,
     nmpc_config.use_static_corridor = false;
 
     const auto path = MakeSwitchbackPath();
-    const auto init_maneuvers = path.numManeuvers();
     const auto result = processor.optimize(path, nmpc_config);
-
-    ASSERT_TRUE(result.success);
-    EXPECT_NE(result.message.find("falling back"), std::string::npos);
-    EXPECT_LE(result.final_maneuvers, static_cast<int>(init_maneuvers));
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.output_level, OutputLevel::kFallback);
+    EXPECT_TRUE(result.optimized_trajectory.empty());
+    EXPECT_EQ(result.final_length, 0);
+    EXPECT_EQ(result.final_maneuvers, 0);
+    const auto& report = result.nmpc_report.at("sqp");
+    EXPECT_EQ(report.at("candidate"), "none");
+    EXPECT_EQ(report.at("stop"), "invalid_input");
+    EXPECT_TRUE(report.at("iterations").empty());
 }
 
 // ============================================================
@@ -240,5 +242,58 @@ TEST(PostProcessorTest, EndToEndSingleManeuverConverges) {
     EXPECT_FALSE(result.optimized_path.empty());
     EXPECT_GT(result.final_length, 0.0);
     EXPECT_GT(result.total_time_ms, 0.0);
+    const auto& report = result.nmpc_report.at("sqp");
+    ASSERT_FALSE(report.at("iterations").empty());
+    const auto& step = report.at("iterations").back();
+    EXPECT_EQ(step.at("qp").at("raw"), 0);
+    EXPECT_TRUE(step.at("after").contains("corridor_violation_m"));
+    EXPECT_TRUE(result.nmpc_report.at("clearance").at("sampled"));
+}
+}  // namespace apa_post_processor
+
+namespace apa_post_processor {
+// 起点固定在占据格内，强制求解器无输出也不能发布失败的参考。
+TEST(PostProcessorTest, CollisionCannotBePublishedAsGeometryFallback) {
+    const auto vehicle = MakeVehicleParams();
+    const auto footprint = MakeFootprintModel();
+    const ESDFMap field(GridMap(0.1, 400, 200, Position{-10, -10}, {{0, 0}}));
+    const PostProcessor processor(vehicle, footprint, field);
+    NMPCConfig config;
+    config.max_iter = 0;
+    const auto result = processor.optimize(
+        MakePathFromManeuver(MakeLongStraightManeuver()), config);
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.output_level, OutputLevel::kFallback);
+    EXPECT_TRUE(result.optimized_path.empty());
+    EXPECT_TRUE(result.optimized_trajectory.empty());
+    EXPECT_FALSE(result.nmpc_report.at("passed"));
+}
+}  // namespace apa_post_processor
+
+namespace apa_post_processor {
+// 两段往返不能仅因试算预算不足便丢弃后退段。
+// 试算预算不足时必须恢复原始网格，发布真实复演通过的控制。
+TEST(PostProcessorTest, PhaseBudgetRestoresOriginalGrid) {
+    const auto car = MakeVehicleParams();
+    const auto footprint = MakeFootprintModel();
+    const auto map = MakeLargeEmptyEsdfMap();
+    const PostProcessor processor(car, footprint, map);
+    NMPCConfig config;
+    config.max_iter = 12;
+    config.phases.enabled = true;
+    config.phases.iterations = 7;
+    config.phases.rounds = 2;
+    const auto input = MakeSwitchbackPath();
+    auto result = processor.optimize(input, config);
+    ASSERT_TRUE(result.nmpc_report.contains("phases"));
+    const auto& trace = result.nmpc_report.at("phases");
+    EXPECT_TRUE(trace.at("restored"));
+    EXPECT_EQ(trace.at("reason"), "iteration budget");
+    EXPECT_TRUE(trace.at("rounds").empty());
+    config.phases.enabled = false;
+    const auto original = processor.optimize(input, config);
+    EXPECT_EQ(result.success, original.success);
+    EXPECT_EQ(result.final_maneuvers, original.final_maneuvers);
+    EXPECT_EQ(result.nmpc_report.at("sqp"), original.nmpc_report.at("sqp"));
 }
 }  // namespace apa_post_processor

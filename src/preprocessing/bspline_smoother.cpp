@@ -292,7 +292,7 @@ struct BSplineObjective {
                     pos + Eigen::Vector2d(cos_th * lx - sin_th * ly,
                                           sin_th * lx + cos_th * ly);
                 const auto [dist, grad_esdf] =
-                    esdf_map.getDistAndGrad(center.x(), center.y());
+                    esdf_map.getDistAndDerivative(center.x(), center.y());
                 const double intrusion = std::max(
                     0.0, outer_circle_radius + config.collision_margin - dist);
                 if (intrusion <= 0.0) {
@@ -768,7 +768,7 @@ BSplineSmoother::Result BSplineSmoother::buildDegenerateResult(
                 pos + Eigen::Vector2d(cos_th * local.x() - sin_th * local.y(),
                                       sin_th * local.x() + cos_th * local.y());
             const auto [dist, grad] =
-                esdf_map_.getDistAndGrad(center.x(), center.y());
+                esdf_map_.getDistAndDerivative(center.x(), center.y());
             CircleEsdfData ced;
             ced.local_offset = local;
             ced.center = center;
@@ -823,7 +823,7 @@ bool BSplineSmoother::validateCollisionFree(
                 pos + Eigen::Vector2d(cos_th * local.x() - sin_th * local.y(),
                                       sin_th * local.x() + cos_th * local.y());
             const auto [dist, grad] =
-                esdf_map_.getDistAndGrad(center.x(), center.y());
+                esdf_map_.getDistAndDerivative(center.x(), center.y());
             const double intrusion = std::max(
                 0.0, outer_circle_radius_ + config_.collision_margin - dist);
             max_intrusion_depth = std::max(max_intrusion_depth, intrusion);
@@ -869,10 +869,9 @@ BSplineSmoother::Result BSplineSmoother::smooth(
     buildReferenceControlPoints(maneuver, control_point_count, ref_points,
                                 ref_normals);
 
-    // 短段（< 2.0m）放开 P₁/P_{N-1} 硬锚定：只保留 P₀/P_N 位置固定，
-    // 起始与终止切向由优化器根据 F_data + F_smooth 自由选择。
-    const bool free_p1 = (arc_length < 0.72);
-    const bool free_pn1 = (arc_length < 0.72);
+    // 两段独立释放切向会使换挡时出现原地横摆。
+    const bool free_p1 = !config_.fix_short_tangents && arc_length < 0.72;
+    const bool free_pn1 = free_p1;
     // 若自由，扩展参考点以覆盖 P₁ 和/或 P_{N-1}
     if (free_p1) {
         // P₁ 的参考位置：锚定延伸点；法向垂直于 P₁_ref - P₀

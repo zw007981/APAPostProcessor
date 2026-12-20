@@ -94,7 +94,7 @@ struct PostProcessorResult {
     std::string message;
     // 端到端总耗时(ms)
     double total_time_ms = 0.0;
-    // 物理方向段数，包含段内反向。空间链按选中时间轴计数，
+    // 物理方向段数，NMPC和空间链按选中时间轴计数，
     // 其它算法按速度符号游程统计，无轨迹时使用路径段数。
     int final_maneuvers = 0;
     // 最终路径长度
@@ -107,6 +107,8 @@ struct PostProcessorResult {
     std::shared_ptr<const TopologyResult> spatial_result;
     // 时间轨迹的逐候选证据，默认不分配。
     nlohmann::json theta_report;
+    // NMPC选中轨迹的复演、来源、控制和被拒候选的诊断
+    nlohmann::json nmpc_report;
 };
 
 // 自适应间隔重试配置。
@@ -176,7 +178,7 @@ class PostProcessor {
         Path optimized_path;
         // NMPC 是否收敛
         bool nmpc_converged = false;
-        // NMPC 是否至少返回了非空轨迹
+        // 是否发布了通过复验的NMPC轨迹
         bool nmpc_had_output = false;
         // 状态消息
         std::string message;
@@ -184,8 +186,12 @@ class PostProcessor {
         double time_ms = 0.0;
         // 预处理轨迹（带时间戳）
         Trajectory preprocessed_traj;
-        // NMPC 轨迹（带时间戳）
+        // 实际选中的轨迹，含通过复验的回退
         Trajectory nmpc_traj;
+        // 选中轨迹的交付等级。
+        OutputLevel level = OutputLevel::kFallback;
+        // 本次七维求解的复演证据
+        nlohmann::json nmpc_report;
     };
     // 用给定配置执行一次预处理 + NMPC 尝试。
     AttemptResult runSingleAttempt(const Path& init_path,

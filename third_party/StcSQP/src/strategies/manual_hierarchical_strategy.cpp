@@ -66,6 +66,12 @@ bool ManualHierarchicalStrategy::solve(const MultiStageOCP& ocp,
         return solveOnce(ocp, initial_guess, solution, opts_.fine_max_iter);
     }
 
+    for (const auto& segment : ocp.segments()) {
+        if (!segment.node_bounds.empty()) {
+            LOG_ERROR("ManualHierarchicalStrategy: fixed node bounds cannot be coarsened");
+            return false;
+        }
+    }
     // 1. 构造粗 OCP（coarsen 保证段数不变）
     MultiStageOCP coarse_ocp = ocp.coarsen(opts_.coarse_n, opts_.coarse_dt);
     assert(coarse_ocp.segments().size() == ocp.segments().size());
@@ -144,22 +150,25 @@ Trajectory ManualHierarchicalStrategy::interpolateDynamicsConsistent(
         const auto& fseg = fine_ocp.segments()[s];
         const auto& cseg = coarse_ocp.segments()[s];
         const int coarse_Ns = cseg.N;
-        const double coarse_dt = cseg.dt;
-        const double fine_dt = fseg.dt;
+        const auto coarse_times = cseg.times();
+        const auto fine_times = fseg.times();
 
-        // 段起始状态取自粗解，保证跨段连续性
-        fine_guess.x[fine_global] = coarse_solution.x[coarse_global];
+        // 只读取一次粗解首态，后续段从上一段传播终点继续。
+        if (s == 0) {
+            fine_guess.x.front() = coarse_solution.x.front();
+        }
 
         for (int j = 0; j < fseg.N; ++j) {
-            const double t = j * fine_dt;
+            const double t = fine_times[j];
 
             // 控制：在粗控制序列上做线性插值，alpha 限制在 [0, 1] 避免外推
             if (coarse_Ns == 1) {
                 fine_guess.u[fine_global + j] = coarse_solution.u[coarse_global];
             } else {
-                int l = std::min(coarse_Ns - 2, static_cast<int>(t / coarse_dt));
+                const auto it = std::upper_bound(coarse_times.begin(), coarse_times.end(), t);
+                const int l = std::min(coarse_Ns - 2, int(it - coarse_times.begin()) - 1);
                 const double alpha = std::clamp(
-                    (t - l * coarse_dt) / coarse_dt, 0.0, 1.0);
+                    (t - coarse_times[l]) / cseg.stepSize(l), 0.0, 1.0);
                 fine_guess.u[fine_global + j] =
                     (1.0 - alpha) * coarse_solution.u[coarse_global + l]
                     + alpha * coarse_solution.u[coarse_global + l + 1];
@@ -168,7 +177,7 @@ Trajectory ManualHierarchicalStrategy::interpolateDynamicsConsistent(
             // 状态：用离散动力学传播，保证 x[k+1] = f(x[k], u[k])
             fseg.dynamics->discretize(
                 fine_guess.x[fine_global + j], fine_guess.u[fine_global + j],
-                fine_dt, fseg.v_sign, x_next);
+                fseg.stepSize(j), fseg.v_sign, x_next);
             fine_guess.x[fine_global + j + 1] = x_next;
         }
 
@@ -196,12 +205,19 @@ Trajectory ManualHierarchicalStrategy::downsampleTrajectory(const Trajectory& fi
     for (size_t s = 0; s < nseg; ++s) {
         const auto& fseg = fine_ocp.segments()[s];
         const auto& cseg = coarse_ocp.segments()[s];
-        const double fine_dt = fseg.dt;
-        const double coarse_dt = cseg.dt;
+        const auto fine_times = fseg.times();
+        const auto coarse_times = cseg.times();
 
         for (int j = 0; j < cseg.N; ++j) {
-            const double t = j * coarse_dt;
-            int fine_j = static_cast<int>(std::round(t / fine_dt));
+            const double t = coarse_times[j];
+            int fine_j = int(std::lower_bound(fine_times.begin(), fine_times.end(), t) - fine_times.begin());
+            // 均匀网格保留原来正中点向上舍入的约定。
+            if (fseg.dt_array.empty() && cseg.dt_array.empty()) {
+                fine_j = static_cast<int>(std::round(j * cseg.dt / fseg.dt));
+            } else if (fine_j > 0 && fine_j <= fseg.N &&
+                t - fine_times[fine_j - 1] < fine_times[fine_j] - t) {
+                --fine_j;
+            }
             fine_j = std::max(0, std::min(fseg.N - 1, fine_j));
             coarse.x[coarse_global + j] = fine.x[fine_global + fine_j];
             coarse.u[coarse_global + j] = fine.u[fine_global + fine_j];

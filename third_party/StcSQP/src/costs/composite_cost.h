@@ -24,6 +24,9 @@ public:
     // 组合求值：依次调用各子代价的 evaluateGradientAndHessian（若子代价已覆写则复用其内部缓存）
     void evaluateGradientAndHessian(const Vector& x, const Vector& u, double& cost,
         Vector& q, Vector& r, Matrix& Q, Matrix& R, Matrix& S) const override;
+    // 为每个子项透传同一节点上下文。
+    void evaluateStage(const CostContext& context, const Vector& x, const Vector& u,
+        double& cost, Vector& q, Vector& r, Matrix& Q, Matrix& R, Matrix& S) const override;
     // 创建副本；对每个子代价调用 clone()，保证多线程场景下各线程持有独立实例
     std::shared_ptr<CostTerm> clone() const;
 

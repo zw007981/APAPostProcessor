@@ -45,23 +45,17 @@ class IterativeCorridorConstraint : public stc_SQP::Constraint {
     std::shared_ptr<stc_SQP::Constraint> clone() const override;
 
    protected:
-    // 从 StageParameters 提取局部步索引
-    int localStepIndex(const stc_SQP::Vector& p) const;
-
-    // 对单个外圆计算约束行，返回 ESDF 梯度是否有效。
-    bool computeCircleConstraint(double x_pos, double y_pos, double theta,
-                                 const Eigen::Vector2d& local_offset,
-                                 double& dist, Eigen::Vector2d& grad,
-                                 Eigen::Matrix<double, 1, 5>& a_row,
-                                 double& g_val) const;
-
-   protected:
+    // 共享只读地图。
     const ESDFMap& esdf_map_;
+    // 车体系圆心。
     const std::vector<Eigen::Vector2d> circle_local_positions_;
+    // 外圆半径。
     double circle_radius_;
+    // 优化期额外余量。
     double hard_margin_;
+    // 段起点，用于兼容既有构造和克隆。
     int global_start_idx_;
+    // 每个节点的外圆总数。
     int constraints_per_step_;
-    static constexpr double kMinValidGradientNorm = 1e-12;
 };
-}  // namespace apa_post_processor
+}

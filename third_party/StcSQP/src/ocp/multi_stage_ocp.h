@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -11,6 +12,49 @@
 #include "stage_parameters.h"
 
 namespace stc_SQP {
+// 行号相对于本节点按声明顺序拼接的一般约束。
+struct SoftRow {
+    // 零基一般行号，不含盒约束。
+    int row;
+    // 上界松弛的二次权重。
+    double quadratic;
+    // 上界松弛的一次权重。
+    double linear;
+    // 启用时，SQP绑定过程行时将两项罚权乘以dt，末点只计一次。
+    // Dense和HPIPM直接使用softAt(k)中的权重，无需再次缩放。
+    bool integrate = false;
+    // 单独汇总调用方指定的一组软行，避免与其它量纲混合。
+    bool monitor = false;
+};
+
+// 非空分量在段盒基础上进一步收紧。
+struct NodeBounds {
+    // 状态下界。
+    Vector x_min;
+    // 状态上界。
+    Vector x_max;
+    // 控制下界。
+    Vector u_min;
+    // 控制上界。
+    Vector u_max;
+};
+
+// 独立末点，代价和约束只接收状态与空控制。
+struct TerminalStage {
+    // 空代价表示不收取末点费用。
+    std::shared_ptr<CostTerm> cost;
+    // 末点独有一般行。
+    std::vector<std::shared_ptr<Constraint>> constraints;
+    // 未列出的行均为硬约束。
+    std::vector<SoftRow> soft_rows;
+    // 末点参数。
+    Vector p;
+    // 末点盒，省略时使用末段状态盒。
+    Vector x_min;
+    // 末点状态上界。
+    Vector x_max;
+};
+
 // OCP 单段描述：同一动力学、同一代价、同一速度方向的连续预测区间
 //   - stage_params 允许非空，要求长度等于本段 N，且每步 p 为 STAGE_PARAM_DIM 维
 //     （当前固定 150）并全部有限。SQP 在约束求值前按 step 注入 p。
@@ -42,6 +86,14 @@ struct StageSegment {
     // 控制上下界
     Vector u_min;
     Vector u_max;
+    // 未列出的约束行为硬行。
+    std::vector<SoftRow> soft_rows;
+    // 可选的N+1个节点盒，最后一项只含状态。
+    std::vector<NodeBounds> node_bounds;
+    // 在现有一般行之后追加整组软约束。
+    void addSoftConstraint(std::shared_ptr<Constraint> constraint, double quadratic, double linear);
+    // 段内累计时间，含起点与末点。
+    std::vector<double> times() const;
     // 返回第 i 步实际使用的时间步长
     double stepSize(int i) const;
 };
@@ -51,6 +103,10 @@ class MultiStageOCP {
 public:
     // 默认构造
     MultiStageOCP() = default;
+    // 省略时末点按末段代价和零控制计算，兼容既有调用。
+    std::optional<TerminalStage> terminal;
+    // 计算每个全局节点的状态和出边控制盒，交界取交集。
+    std::vector<NodeBounds> bounds() const;
     // 添加一段 OCP 描述
     void addSegment(const StageSegment& segment);
     // 返回所有段

@@ -1,10 +1,12 @@
+#include "core/NMPC/preprocessing_to_ocp_converter.h"
+
 #include <gtest/gtest.h>
 
 #include <cmath>
 #include <limits>
 
+#include "../src/core/NMPC/bicycle_model_jerk.h"
 #include "core/NMPC/nmpc_solver.h"
-#include "core/NMPC/preprocessing_to_ocp_converter.h"
 #include "preprocessing/preprocessing_pipeline.h"
 #include "spatial/esdf_map.h"
 #include "spatial/grid_map.h"
@@ -380,21 +382,18 @@ TEST(PreprocessingToOcpConverterTest, MapsDtArrayAndInitialGuess) {
         EXPECT_DOUBLE_EQ(x(2), pt.theta);
         EXPECT_DOUBLE_EQ(x(3), pt.getV());
         EXPECT_DOUBLE_EQ(x(4), pt.getDelta());
-        // 状态增广（BicycleModelJerk）：a、delta_dot 现为状态分量 5、6，
-        // 初始猜测直接复用微分平坦已解出的参考值。
-        EXPECT_DOUBLE_EQ(x(5), pt.getA());
+        // 速度QP容差可能使参考稍越界，装配应严格裁到车辆能力。
+        EXPECT_DOUBLE_EQ(x(5), std::clamp(pt.getA(), vehicle_params.max_decel,
+                                          vehicle_params.max_accel));
         EXPECT_DOUBLE_EQ(x(6), pt.getDeltaDot());
     }
     for (std::size_t i = 0; i < pipe_result.delta_t.size(); ++i) {
-        const auto& pt = pipe_result.z_ref[i];
-        const auto& pt_next = pipe_result.z_ref[i + 1];
-        const double dt_i = pipe_result.delta_t[i];
+        const auto& left = conv.init_guess.x[i];
+        const auto& right = conv.init_guess.x[i + 1];
         const auto& u = conv.init_guess.u[i];
-        // 新控制量 [jerk, ddelta_dot] 的初始猜测为相邻 z_ref 点 a/delta_dot 的
-        // 有限差分近似（与 PreprocessingToOcpConverter::convert 实现一致）。
-        EXPECT_DOUBLE_EQ(u(0), (pt_next.getA() - pt.getA()) / dt_i);
-        EXPECT_DOUBLE_EQ(u(1),
-                         (pt_next.getDeltaDot() - pt.getDeltaDot()) / dt_i);
+        const double h = pipe_result.delta_t[i];
+        EXPECT_DOUBLE_EQ(u(0), (right(5) - left(5)) / h);
+        EXPECT_DOUBLE_EQ(u(1), (right(6) - left(6)) / h);
     }
 }
 
@@ -624,8 +623,8 @@ TEST(PreprocessingToOcpConverterTest, ReturnsLastIterateOnMaxIterExhaustion) {
 }
 
 // 通过设置 max_iter=0 让 NmpcSolver 在 validateProblem 阶段即失败，
-// 验证业务层（模拟 main.cpp 逻辑）正确回退到预处理 z_ref 并标注状态。
-TEST(PreprocessingToOcpConverterTest, FallsBackToPreprocessingOnNmpcFailure) {
+// 非空参考仍可供诊断，空求解输出不可伪装成时间轨迹。
+TEST(PreprocessingToOcpConverterTest, KeepsReferenceSeparateFromEmptySolverOutput) {
     const auto vehicle_params = MakeVehicleParams();
     const auto footprint = MakeFootprintModel();
     const auto esdf_map = MakeLargeEmptyEsdfMap();
@@ -650,15 +649,353 @@ TEST(PreprocessingToOcpConverterTest, FallsBackToPreprocessingOnNmpcFailure) {
     ASSERT_TRUE(nmpc_result.trajectory.x.empty())
         << "max_iter=0 should produce empty trajectory";
 
-    // 回退路径：直接把 z_ref 转成 Path
-    Path fallback_path;
-    for (const auto& pt : pipe_result.z_ref) {
-        fallback_path.addPoint(pt);
-    }
-    fallback_path.finalize();
-
-    EXPECT_FALSE(fallback_path.empty());
-    EXPECT_EQ(fallback_path.size(), pipe_result.z_ref.size());
+    EXPECT_TRUE(nmpc_result.trajectory.u.empty());
+    EXPECT_EQ(nmpc_result.report.accepted, 0);
+    EXPECT_EQ(nmpc_result.report.reason, stc_SQP::StopReason::INVALID_INPUT);
+    EXPECT_EQ(conv.init_guess.x.size(), pipe_result.z_ref.size());
 }
 
+// 相邻状态的加速度和转速被裁至同一限值。
+// 触发原因：从裁剪前的状态差分会产生虚假控制。
+// 预期行为：装配控制为零，非法步长或状态抛出异常。
+TEST(PreprocessingToOcpConverterTest,
+     DifferencesUseBoundedStatesAndFiniteGrid) {
+    const PreprocessingToOcpConverter converter(MakeVehicleParams());
+    const auto path = MakePathFromManeuver(MakeLongStraightManeuver());
+    PreprocessingPipelineResult input;
+    input.success = true;
+    // 保留独立停车末点，差分测试取两个内部节点。
+    input.z_ref.resize(4);
+    input.delta_t = {0.1, 0.2, 0.3};
+    for (int i = 0; i < 3; ++i) {
+        auto& point = input.z_ref[i];
+        point.x = i;
+        point.setV(0.2);
+        point.setDelta(0.0);
+        point.setA(i == 0 ? 0.0 : i + 2.0);
+        point.setDeltaDot(i == 0 ? 0.0 : i + 1.0);
+    }
+    input.z_ref.back() = input.z_ref.front();
+    input.z_ref.back().x = 3.0;
+    input.z_ref.back().setV(0.0);
+    const auto assembled = converter.convert(path, input);
+    ASSERT_EQ(assembled.init_guess.u.size(), 3U);
+    EXPECT_DOUBLE_EQ(assembled.init_guess.u[1].norm(), 0.0);
+    for (double dt : {0.0, -1.0, std::numeric_limits<double>::infinity(),
+                      std::numeric_limits<double>::quiet_NaN()}) {
+        input.delta_t[1] = dt;
+        EXPECT_THROW(converter.convert(path, input), std::invalid_argument);
+    }
+    input.delta_t[1] = 0.1;
+    input.z_ref.back().theta = std::numeric_limits<double>::infinity();
+    EXPECT_THROW(converter.convert(path, input), std::invalid_argument);
+}
+
+// 低于速度推断阈值的两段在停车后换向。
+// 触发原因：仅依靠速度会合并方向相反的运动。
+// 预期行为：按标签切段，停车归前段，拒绝缺失的标签。
+TEST(PreprocessingToOcpConverterTest, MapsIntervalsAcrossStops) {
+    PreprocessingPipelineResult input;
+    input.success = true;
+    input.z_ref.resize(6);
+    input.delta_t = {0.12, 0.13, 0.5, 0.14, 0.15};
+    input.interval_directions = {1, 1, 0, -1, -1};
+    for (std::size_t i = 0; i < input.z_ref.size(); ++i) {
+        auto& point = input.z_ref[i];
+        point.x = std::min(i, 5 - i) * 1e-8;
+        point.setV(i == 1 ? 1e-7 : i == 4 ? -1e-7 : 0.0);
+        point.setA(0.0);
+        point.setDelta(0.0);
+        point.setDeltaDot(0.0);
+    }
+    const PreprocessingToOcpConverter converter(MakeVehicleParams());
+    const auto path = MakePathFromManeuver(MakeLongStraightManeuver());
+    const auto result = converter.convert(path, input);
+    EXPECT_EQ(result.interval_directions, input.interval_directions);
+    ASSERT_EQ(result.ocp.segments().size(), 2U);
+    EXPECT_EQ(result.ocp.segments()[0].N, 3);
+    EXPECT_EQ(result.ocp.segments()[1].v_sign, -1.0);
+    EXPECT_EQ(result.ocp.segments()[1].dt_array,
+              (std::vector<double>{0.14, 0.15}));
+    input.interval_directions.pop_back();
+    EXPECT_THROW(converter.convert(path, input), std::invalid_argument);
+}
+
+// 固定历史长步区间的状态和控制。
+// 触发原因：端点角度合规无法排除步内越界。
+// 预期行为：重现内部转角峰值与细分积分的航向差。
+TEST(PreprocessingToOcpConverterTest, ReplaysLongIntervalWithoutDataset) {
+    const BicycleModelJerk model(3.0, 10.0);
+    constexpr double DT = 32.966820481 - 30.273618384;
+    stc_SQP::Vector state(7), control(2), single;
+    state << -961.097852612, -43.580019193, -2.009441834, -0.069553524,
+        -0.477267156, -0.498293412, -0.494534976;
+    control << (-0.020993457 - state(5)) / DT, (0.494530799 - state(6)) / DT;
+    model.discretize(state, control, DT, -1.0, single);
+    EXPECT_LT(std::abs(state(4)), 0.47728);
+    EXPECT_LT(std::abs(single(4)), 0.47728);
+    EXPECT_NEAR(state(4) - state(6) * state(6) / (2.0 * control(1)), -0.810239,
+                1e-6);
+    EXPECT_NEAR(single(2), -1.393403572, 1e-7);
+    stc_SQP::Vector subdivided;
+    BicycleModelJerk(3.0).discretize(state, control, DT, -1.0, subdivided);
+    for (int step = 0; step < 512; ++step) {
+        stc_SQP::Vector next;
+        model.discretize(state, control, DT / 512.0, -1.0, next);
+        state = std::move(next);
+    }
+    EXPECT_NEAR(single(2) - state(2), 0.20529925, 1e-7);
+    EXPECT_NEAR(subdivided(2), state(2), 1e-6);
+}
+
+// 前端给定非零初速和转角。
+// 触发原因：在行驶前插入停车打轮会改变真实首态。
+// 预期行为：装配保留首态，首个区间为行驶。
+TEST(PreprocessingToOcpConverterTest, PreservesMovingInitialState) {
+    const auto vehicle = MakeVehicleParams();
+    const auto footprint = MakeFootprintModel();
+    const auto map = MakeLargeEmptyEsdfMap();
+    const PreprocessingPipeline pipeline(MakePipelineConfig(), vehicle,
+                                         footprint, map);
+    const auto path = MakePathFromManeuver(MakeLongStraightManeuver());
+    const auto grid = pipeline.run(path, 0.3, 0.16);
+    ASSERT_TRUE(grid.success) << grid.status_msg;
+    const auto result =
+        PreprocessingToOcpConverter(vehicle).convert(path, grid);
+    const auto& first = result.init_guess.x.front();
+    EXPECT_DOUBLE_EQ(first[0], path.front().x);
+    EXPECT_DOUBLE_EQ(first[1], path.front().y);
+    EXPECT_DOUBLE_EQ(first[2], path.front().theta);
+    EXPECT_DOUBLE_EQ(first[3], 0.3);
+    EXPECT_DOUBLE_EQ(first[4], 0.16);
+    EXPECT_EQ(result.interval_directions.front(), 1);
+}
+
+// 极小或极大的正步长加入已有时钟。
+// 触发原因：浮点加法可能吞掉步长或溢出。
+// 预期行为：拒绝时刻不增长或非有限的网格。
+TEST(PreprocessingToOcpConverterTest, RejectsVanishingAndOverflowingTimes) {
+    PreprocessingPipelineResult grid;
+    grid.success = true;
+    grid.z_ref.resize(3);
+    for (auto& point : grid.z_ref) {
+        point.setV(0.1);
+        point.setA(0.0);
+        point.setDelta(0.0);
+        point.setDeltaDot(0.0);
+    }
+    const auto path = MakePathFromManeuver(MakeLongStraightManeuver());
+    const PreprocessingToOcpConverter converter(MakeVehicleParams());
+    grid.delta_t = {1.0, 1e-18};
+    EXPECT_THROW(converter.convert(path, grid), std::invalid_argument);
+    grid.delta_t = {1e308, 1e308};
+    EXPECT_THROW(converter.convert(path, grid), std::invalid_argument);
+}
+
+// 两挡的行驶加减速上界非对称，驻留两侧共享状态。
+// 触发原因：只收紧控制初值会放宽求解器实际状态边界。
+// 预期行为：全部节点使用严限，换向与终点停车，驻留无跃度。
+TEST(PreprocessingToOcpConverterTest, UsesVehicleLimitsAndStationaryBoxes) {
+    const auto path = MakePathFromManeuver(MakeLongStraightManeuver());
+    PreprocessingPipelineResult input;
+    input.success = true;
+    input.interval_directions = {1, 1, 0, -1, -1};
+    input.delta_t = {0.3, 0.2, 0.5, 0.2, 0.3};
+    input.z_ref.resize(6);
+    for (std::size_t k = 0; k < input.z_ref.size(); ++k) {
+        auto& point = input.z_ref[k];
+        point.x = std::min(k, 5 - k) * 0.1;
+        point.setV(k == 1 ? 0.1 : k == 4 ? -0.1 : 0.0);
+        point.setA(k == 1 ? 3.0 : k == 4 ? -3.0 : 0.0);
+        point.setDelta(0.0);
+        point.setDeltaDot(k == 1 ? 0.9 : 0.0);
+    }
+    for (double rate : {1.0, 0.23}) {
+        PathToOcpConfig config;
+        config.steer_rate_limit = rate;
+        const PreprocessingToOcpConverter converter(MakeVehicleParams(),
+                                                    config);
+        const auto model = converter.convert(path, input);
+        const auto boxes = model.ocp.bounds();
+        ASSERT_EQ(boxes.size(), 6U);
+        EXPECT_DOUBLE_EQ(boxes[1].x_min(5), -1.5);
+        EXPECT_DOUBLE_EQ(boxes[1].x_max(5), 1.0);
+        EXPECT_DOUBLE_EQ(boxes[4].x_min(5), -1.0);
+        EXPECT_DOUBLE_EQ(boxes[4].x_max(5), 1.5);
+        EXPECT_DOUBLE_EQ(boxes[1].x_max(6), std::min(rate, 0.4));
+        EXPECT_DOUBLE_EQ(model.init_guess.x[1](6), std::min(rate, 0.4));
+        EXPECT_DOUBLE_EQ(model.init_guess.x[4](5), -1.0);
+        EXPECT_DOUBLE_EQ(boxes[2].u_min(0), 0.0);
+        EXPECT_DOUBLE_EQ(boxes[2].u_max(0), 0.0);
+        for (int k : {2, 3, 5}) {
+            for (int index : {3, 5, 6}) {
+                EXPECT_DOUBLE_EQ(boxes[k].x_min(index), 0.0);
+                EXPECT_DOUBLE_EQ(boxes[k].x_max(index), 0.0);
+            }
+        }
+        input.z_ref[0].setDeltaDot(0.41);
+        EXPECT_THROW(converter.convert(path, input), std::invalid_argument);
+        input.z_ref[0].setDeltaDot(0.0);
+    }
+}
+
+// 旧网格data6的相邻两步跨越切口。
+// 触发原因：预测航向和打靶航向直接相减时误差接近整圈。
+// 预期行为：沿用原步长的局部缺陷为正，回缩后还原预测。
+TEST(PreprocessingToOcpConverterTest, OldReverseSeamUsesLocalDifference) {
+    const BicycleModelJerk model(3.0, 10.0);
+    for (int i : {0, 1}) {
+        stc_SQP::Vector x(7), u(2), next, restored;
+        if (i == 0) {
+            x << -5.979837209075113, 7.958975543283573, -3.13154637443815,
+                -0.9999868262696522, -0.37302255287875163,
+                -5.997875224022048e-05, 0.5336734173386158;
+            u << 0.00017749420825596683, 0.13905571129682925;
+        } else {
+            x << -5.837320459087136, 7.958992818806833, 3.1308659617020766,
+                -0.9999941199643024, -0.4523506953068389,
+                -3.468226757612116e-05, 0.5534916452280738;
+            u << 0.00012246307303814222, -0.8978748188382826;
+        }
+        model.discretize(
+            x, u, i == 0 ? 0.1425200569227527 : 0.13399435659849207, -1, next);
+        auto shooting = next;
+        shooting(2) = i == 0 ? 3.1308659617020766 : 3.107238517060885;
+        const auto error = model.difference(next, shooting);
+        EXPECT_NEAR(error(2), i == 0 ? 0.037294709 : 0.043472768, 1e-9);
+        model.retract(shooting, 1.0, error, restored);
+        EXPECT_TRUE(next.isApprox(restored, 1e-12));
+    }
+}
+
+// 输入提供时长超出七维模型的单步积分预算。
+// 避免在并行线性化内才发现不可执行步长且丢失区间位置。
+// 转换阶段必须报告首个超预算的全局区间。
+TEST(PreprocessingToOcpConverterTest, DiagnosesExcessiveIntegrationBudget) {
+    PreprocessingPipelineResult input;
+    input.success = true;
+    input.delta_t = {0.1, 300.0};
+    input.z_ref.resize(3);
+    for (auto& point : input.z_ref) {
+        point.setV(0.0);
+        point.setA(0.0);
+        point.setDelta(0.0);
+        point.setDeltaDot(0.0);
+    }
+    const auto path = MakePathFromManeuver(MakeLongStraightManeuver());
+    try {
+        PreprocessingToOcpConverter(MakeVehicleParams()).convert(path, input);
+        FAIL() << "Expected integration budget rejection";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string(error.what()).find("interval 1"),
+                  std::string::npos);
+    }
+}
 }  // namespace apa_post_processor
+
+namespace apa_post_processor {
+// 用常值控制把同一秒拆为三个非均匀步，核实积分与末点目标独立。
+TEST(PreprocessingToOcpConverterTest, IntegratesRunningAndUsesParkingGoal) {
+    const auto path = MakePathFromManeuver(MakeLongStraightManeuver());
+    const PathToOcpConfig config;
+    const PreprocessingToOcpConverter converter(MakeVehicleParams(), config);
+    PreprocessingPipelineResult input;
+    input.success = true;
+    input.delta_t = {0.1, 0.2, 0.7};
+    input.z_ref.resize(4);
+    for (auto& point : input.z_ref) {
+        point.setDelta(0);
+        point.setA(0);
+        point.setV(0);
+        point.setDeltaDot(0);
+    }
+    input.z_ref.back().theta = 0.2;
+    const auto problem = converter.convert(path, input);
+    ASSERT_TRUE(problem.ocp.terminal);
+    const auto& end = *problem.ocp.terminal;
+    ASSERT_TRUE(end.cost);
+    stc_SQP::Vector x = stc_SQP::Vector::Zero(7), q, r;
+    stc_SQP::Matrix Q, R, S;
+    x(0) = path.back().x;
+    double value = 0, sum = 0;
+    end.cost->evaluateStage({0, end.p, true}, x, {}, value, q, r, Q, R, S);
+    EXPECT_NEAR(value, 0, 1e-10);
+    EXPECT_NEAR(Q(2, 2), config.terminal_heading_weight, 1e-10);
+    const auto& stage = problem.ocp.segments().front();
+    stc_SQP::Vector u = stc_SQP::Vector::Ones(2);
+    double density = 0;
+    stage.cost->evaluate(x, u, density);
+    stage.cost->evaluateGradientAndHessian(x, u, value, q, r, Q, R, S);
+    EXPECT_NEAR(value, density, 1e-12);
+    for (int k = 0; k < stage.N; ++k) {
+        const double dt = stage.stepSize(k);
+        const stc_SQP::CostContext context{dt, stage.stage_params[k].p, false};
+        stage.cost->evaluateStage(context, x, u, value, q, r, Q, R, S);
+        sum += value;
+        EXPECT_NEAR(R(0, 0), dt * config.smoothing_jerk_weight, 1e-12);
+        EXPECT_NEAR(r(0), R(0, 0), 1e-12);
+        EXPECT_NEAR(Q(0, 0), dt * config.global_target_position_weight, 1e-12);
+        const double center = value, derivative = r(0);
+        double plus = 0, minus = 0;
+        const auto step = (1e-4 * stc_SQP::Vector::Unit(2, 0)).eval();
+        stage.cost->evaluateStage(context, x, u + step, plus, q, r, Q, R, S);
+        stage.cost->evaluateStage(context, x, u - step, minus, q, r, Q, R, S);
+        EXPECT_NEAR((plus - minus) / 2e-4, derivative, 1e-9);
+        EXPECT_NEAR((plus + minus - 2 * center) / 1e-8, R(0, 0), 1e-7);
+    }
+    EXPECT_NEAR(sum, 0.5 * (config.smoothing_jerk_weight +
+                            config.smoothing_steer_accel_weight), 1e-12);
+    // 匀速位移的一秒时间律，左端矩形求积逐步逼近二次误差积分。
+    double previous = 1.0;
+    u.setZero();
+    for (int count : {1, 2, 4, 8, 16}) {
+        const double dt = 1.0 / count;
+        double integral = 0;
+        for (int k = 0; k < count; ++k) {
+            x(0) = path.back().x + k * dt;
+            stage.cost->evaluateStage({dt, stage.stage_params.front().p, false},
+                x, u, value, q, r, Q, R, S);
+            integral += value;
+        }
+        const double normalized = 2 * integral / config.global_target_position_weight;
+        const double error = 1.0 / 3.0 - normalized;
+        EXPECT_NEAR(error, 0.5 * dt - dt * dt / 6.0, 1e-12);
+        EXPECT_LT(error, previous);
+        previous = error;
+    }
+}
+}
+
+namespace apa_post_processor {
+// 仅末点压住障碍时，终端独立软行仍应产生违反量。
+TEST(PreprocessingToOcpConverterTest, TerminalOnlyCollisionIsReported) {
+    const auto vehicle = MakeVehicleParams();
+    const auto model = MakeFootprintModel();
+    const ESDFMap map(GridMap(0.2, 150, 100, Position{-10, -10},
+                              {Position{5.0, 0.0}}));
+    PreprocessingPipelineResult input;
+    input.success = true;
+    input.delta_t = {0.5};
+    input.z_ref.resize(2);
+    for (auto& point : input.z_ref) {
+        point.setV(0);
+        point.setA(0);
+        point.setDelta(0);
+        point.setDeltaDot(0);
+    }
+    input.z_ref.back().x = 5;
+    const auto path = MakePathFromManeuver(MakeLongStraightManeuver());
+    const auto problem = PreprocessingToOcpConverter(vehicle).convert(path, input);
+    NMPCConfig config;
+    config.max_iter = 1;
+    const auto result = NmpcSolver(vehicle, model, config).optimize(
+        problem.ocp, problem.init_guess, map);
+    ASSERT_EQ(result.report.iterations.size(), 1u);
+    const auto& initial = result.report.iterations.front().before;
+    EXPECT_EQ(initial.node, 1);
+    EXPECT_GT(initial.slack, 0.1);
+    EXPECT_GT(initial.terminal, 0);
+    EXPECT_DOUBLE_EQ(initial.monitored, initial.slack);
+    EXPECT_EQ(initial.monitored_node, 1);
+}
+}

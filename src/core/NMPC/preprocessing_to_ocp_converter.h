@@ -21,6 +21,8 @@ class PreprocessingToOcpConverter {
         // 截断后的静态走廊系数矩阵
         Eigen::MatrixXd static_corridor_C;
         Eigen::VectorXd static_corridor_d;
+        // 显式标记各控制对应的行驶方向，停车为0
+        std::vector<int> interval_directions;
     };
     // 使用车辆参数与 OCP 装配配置构造转换器。
     explicit PreprocessingToOcpConverter(
@@ -43,10 +45,10 @@ class PreprocessingToOcpConverter {
     // 按速度符号推断分段边界，全零速度时返回单一段。
     static std::vector<SegmentBoundary> InferSegmentBoundaries(
         const Path& original_path, const std::vector<TrajectoryPoint>& z_ref);
-    // 为单个边界构建 StageSegment，is_terminal 表示是否为最后一段。
+    // 为单个边界构建 StageSegment，goal为原始停车目标。
     stc_SQP::StageSegment buildSegment(
         const PreprocessingPipelineResult& pipe_result,
-        const SegmentBoundary& boundary, bool is_terminal) const;
+        const SegmentBoundary& boundary, const Pose& goal) const;
     // 按 OCP 总步数截断静态走廊系数。
     static void TruncateCorridor(const PreprocessingPipelineResult& pipe_result,
                                  int total_steps, Result& result);

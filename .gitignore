@@ -11,6 +11,7 @@ src/generated/
 altro-main/
 fig/test/
 reference/
+scenarios/
 
 .favorites.json
 note.md

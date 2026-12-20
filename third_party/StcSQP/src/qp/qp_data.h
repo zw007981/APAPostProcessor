@@ -104,6 +104,12 @@ public:
     std::vector<Eigen::Map<Vector>, Eigen::aligned_allocator<Eigen::Map<Vector>>> ubx;
     std::vector<Eigen::Map<Vector>, Eigen::aligned_allocator<Eigen::Map<Vector>>> lbu;
     std::vector<Eigen::Map<Vector>, Eigen::aligned_allocator<Eigen::Map<Vector>>> ubu;
+    // 每个节点有效行数，不含尾部填充。
+    std::vector<int> active_rows;
+    // 非空时逐节点定义，含末点。
+    std::vector<SoftConstraintConfig> node_soft;
+    // 统一访问逐节点和旧版同构布局。
+    const SoftConstraintConfig& softAt(int k) const;
     // 软约束配置（nullptr 表示无软约束）
     std::unique_ptr<SoftConstraintConfig> soft_config;
 };

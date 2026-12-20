@@ -33,6 +33,12 @@ std::string PlanningScene::optimizeSummary() const {
         << "m, maneuvers=" << init_path_.numManeuvers() << "->"
         << last_result_.final_maneuvers << ", time_ms=" << std::setprecision(1)
         << last_result_.total_time_ms;
+    if (last_result_.nmpc_report.is_object()) {
+        const auto& report = last_result_.nmpc_report;
+        oss << ", source=" << report.value("source", "none")
+            << ", shifts=" << report.value("shifts", 0)
+            << ", dwell_windows=" << report.value("dwell_windows", 0);
+    }
     return oss.str();
 }
 

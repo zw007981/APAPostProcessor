@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <math/math_util.hpp>
 #include <memory>
 #include <stdexcept>
@@ -17,34 +18,33 @@
 #include "apa_esdf_map_adapter.h"
 #include "iterative_corridor_constraint.h"
 #include "position_trust_region_constraint.h"
+#include "running_cost.h"
 #include "static_corridor_linear_constraint.h"
 #include "theta_trust_region_constraint.h"
 #include "vehicle_circle_geometry.h"
 
 namespace {
 void SetStcSqpLogSink() {
-    static bool initialized = false;
-    if (initialized) {
-        return;
-    }
-    initialized = true;
-    stc_SQP::Logger::SetSink(
-        [](stc_SQP::LogLevel level, const std::string& msg) {
-            switch (level) {
-                case stc_SQP::LogLevel::ERROR:
-                    LOG_FMT_ERROR("StcSQP: {}", msg);
-                    break;
-                case stc_SQP::LogLevel::WARN:
-                    LOG_FMT_WARN("StcSQP: {}", msg);
-                    break;
-                case stc_SQP::LogLevel::INFO:
-                    LOG_FMT_INFO("StcSQP: {}", msg);
-                    break;
-                default:
-                    LOG_FMT_DEBUG("StcSQP: {}", msg);
-                    break;
-            }
-        });
+    static std::once_flag INITIALIZATION;
+    std::call_once(INITIALIZATION, [] {
+        stc_SQP::Logger::SetSink(
+            [](stc_SQP::LogLevel level, const std::string& msg) {
+                switch (level) {
+                    case stc_SQP::LogLevel::ERROR:
+                        LOG_FMT_ERROR("StcSQP: {}", msg);
+                        break;
+                    case stc_SQP::LogLevel::WARN:
+                        LOG_FMT_WARN("StcSQP: {}", msg);
+                        break;
+                    case stc_SQP::LogLevel::INFO:
+                        LOG_FMT_INFO("StcSQP: {}", msg);
+                        break;
+                    default:
+                        LOG_FMT_DEBUG("StcSQP: {}", msg);
+                        break;
+                }
+            });
+    });
 }
 }  // namespace
 
@@ -102,6 +102,9 @@ NmpcSolver::Result NmpcSolver::solveOcp(const stc_SQP::MultiStageOCP& ocp,
                                         const stc_SQP::Trajectory& init_guess,
                                         const ESDFMap& esdf_map) const {
     const int circle_num = static_cast<int>(circle_local_positions_.size());
+    if (!ocp.validate() || ocp.nx() < 5) {
+        return {};
+    }
     const int total_steps = ocp.totalSteps();
     const int nx = ocp.nx();
     const int nu = ocp.nu();
@@ -110,7 +113,8 @@ NmpcSolver::Result NmpcSolver::solveOcp(const stc_SQP::MultiStageOCP& ocp,
     const bool use_omp = stc_SQP::strategy_internal::computeUseOmp(
         total_steps, config_.short_n_threshold);
 
-    // 迭代走廊是安全下界始终生效；静态舒适走廊按需叠加为 HPIPM 软约束。
+    // 七维显式末点与五维历史入口分别保留各自的求积约定。
+    const bool timed = nx == 7 && ocp.terminal.has_value();
     stc_SQP::MultiStageOCP mutable_ocp = ocp;
     const bool has_static_corridor =
         config_.static_corridor_C.has_value() &&
@@ -147,103 +151,113 @@ NmpcSolver::Result NmpcSolver::solveOcp(const stc_SQP::MultiStageOCP& ocp,
     int global_step_offset = 0;
     int seg_idx = 0;
     for (auto& segment : mutable_ocp.segments()) {
+        const auto existing = segment.soft_rows.size();
+        segment.constraints.reserve(segment.constraints.size() + 4);
         const bool is_last_segment = (seg_idx == num_segments - 1);
         if (use_theta_tracking) {
             // 航向跟踪：复用 ThetaTrustRegionConstraint 的 ng=2 约束形式，作为
             // HPIPM 软约束注入。
-            segment.constraints.push_back(
+            segment.addSoftConstraint(
                 std::make_shared<ThetaTrustRegionConstraint>(
-                    config_.max_theta_deviation_from_ref));
+                    config_.max_theta_deviation_from_ref),
+                config_.theta_tracking_weight, config_.theta_tracking_weight);
         }
         if (use_position_tracking) {
             // 位置跟踪：复用 PositionTrustRegionConstraint 的 ng=4
             // 约束形式，作为 HPIPM 软约束注入。
-            segment.constraints.push_back(
+            segment.addSoftConstraint(
                 std::make_shared<PositionTrustRegionConstraint>(
-                    config_.max_position_deviation_from_ref));
+                    config_.max_position_deviation_from_ref),
+                config_.position_tracking_weight,
+                config_.position_tracking_weight);
         }
-        // 迭代走廊：每轮 SQP 重新线性化 ESDF，始终注入提供碰撞安全下界。
-        segment.constraints.push_back(
+        // 仅标记实际外圆行，避免把跟踪超限当成避障侵入。
+        const auto corridor_start = segment.soft_rows.size();
+        segment.addSoftConstraint(
             std::make_shared<IterativeCorridorConstraint>(
                 esdf_map, circle_local_positions_, circle_radius_,
-                global_step_offset, circle_num, config_.corridor_hard_margin));
+                global_step_offset, circle_num, config_.corridor_hard_margin),
+            config_.corridor_soft_quadratic_weight,
+            config_.corridor_soft_linear_weight);
+        for (auto i = corridor_start; i < segment.soft_rows.size(); ++i) {
+            segment.soft_rows[i].monitor = true;
+        }
         if (inject_comfort_corridor) {
             // 静态舒适走廊：预处理冻结线性化的舒适度软约束。
-            segment.constraints.push_back(
+            segment.addSoftConstraint(
                 std::make_shared<StaticCorridorLinearConstraint>(
                     *config_.static_corridor_C, *config_.static_corridor_d,
                     global_step_offset, static_constraints_per_step, segment.N,
                     /*skip_last_step=*/is_last_segment &&
-                        config_.skip_last_step_corridor));
+                        config_.skip_last_step_corridor),
+                config_.static_corridor_soft_weight,
+                config_.static_corridor_soft_weight);
+        }
+        for (auto i = existing; i < segment.soft_rows.size(); ++i) {
+            segment.soft_rows[i].integrate = timed;
         }
         global_step_offset += segment.N;
         ++seg_idx;
     }
 
-    // ESDF 代价提供软引导梯度，迭代走廊提供安全下界，两者协同不互斥。
-    // 适配器必须在 SQP 求解期间保持存活。
-    std::unique_ptr<ApaEsdfMapAdapter> esdf_adapter;
+    // 末点没有出边，静态行只覆盖过程，动态走廊覆盖末点。
+    if (timed) {
+        auto& terminal = *mutable_ocp.terminal;
+        int offset = 0;
+        for (const auto& row : terminal.constraints) {
+            offset += row->ng();
+        }
+        terminal.constraints.reserve(terminal.constraints.size() + 1);
+        terminal.constraints.emplace_back(
+            std::make_shared<IterativeCorridorConstraint>(
+                esdf_map, circle_local_positions_, circle_radius_, total_steps,
+                circle_num, config_.corridor_hard_margin));
+        terminal.soft_rows.reserve(terminal.soft_rows.size() + circle_num);
+        for (int i = 0; i < circle_num; ++i) {
+            terminal.soft_rows.push_back(
+                {offset + i, config_.corridor_soft_quadratic_weight,
+                 config_.corridor_soft_linear_weight, false, true});
+        }
+    }
+    // 直接罚通过同一地图求值，过程积分，末点单独计费。
+    const ApaEsdfMapAdapter adapter(esdf_map);
     if (config_.esdf_penalty_weight > 0.0) {
-        esdf_adapter = std::make_unique<ApaEsdfMapAdapter>(esdf_map);
-        auto esdf_penalty_cost =
-            std::make_shared<stc_SQP::CircleFootprintEsdfPenaltyCost>(
-                circle_local_positions_, circle_radius_,
-                config_.esdf_safety_margin, *esdf_adapter,
-                config_.esdf_penalty_weight);
+        const auto add_penalty = [&](std::shared_ptr<stc_SQP::CostTerm>& cost,
+                                     bool integrate) {
+            std::shared_ptr<stc_SQP::CostTerm> penalty =
+                std::make_shared<stc_SQP::CircleFootprintEsdfPenaltyCost>(
+                    circle_local_positions_, circle_radius_,
+                    config_.esdf_safety_margin, adapter,
+                    config_.esdf_penalty_weight);
+            if (integrate) {
+                penalty = std::make_shared<RunningCost>(penalty);
+            }
+            if (cost) {
+                cost = std::make_shared<stc_SQP::CompositeCost>(
+                    std::vector<std::shared_ptr<stc_SQP::CostTerm>>{cost,
+                                                                    penalty});
+            } else {
+                cost = penalty;
+            }
+        };
         for (auto& segment : mutable_ocp.segments()) {
-            auto composite = std::make_shared<stc_SQP::CompositeCost>(
-                std::vector<std::shared_ptr<stc_SQP::CostTerm>>{
-                    segment.cost, esdf_penalty_cost->clone()});
-            segment.cost = std::move(composite);
+            add_penalty(segment.cost, timed);
+        }
+        if (timed) {
+            add_penalty(mutable_ocp.terminal->cost, false);
         }
     }
 
-    int ng_max = 0;
-    int ns_per_step = 0;
-    std::vector<int> soft_constraint_idxs;
-    // Zu（二次项）与 zu（一次项）分开维护；迭代走廊使用独立字段。
-    std::vector<double> soft_Zu_weights;
-    std::vector<double> soft_zu_weights;
-    // 按注入顺序动态累加行偏移量，必须与上方约束注入循环顺序一致。
-    {
-        int offset = 0;
-        if (use_theta_tracking) {
-            // 航向跟踪 2 行全部注册为软约束。
-            for (int j = 0; j < 2; ++j) {
-                soft_constraint_idxs.push_back(offset + j);
-                soft_Zu_weights.push_back(config_.theta_tracking_weight);
-                soft_zu_weights.push_back(config_.theta_tracking_weight);
-            }
-            offset += 2;
-        }
-        if (use_position_tracking) {
-            // 位置跟踪 4 行全部注册为软约束。
-            for (int j = 0; j < 4; ++j) {
-                soft_constraint_idxs.push_back(offset + j);
-                soft_Zu_weights.push_back(config_.position_tracking_weight);
-                soft_zu_weights.push_back(config_.position_tracking_weight);
-            }
-            offset += 4;
-        }
-        // 迭代走廊：始终注入，全部行软化，Zu/zu 使用解耦后的独立字段。
-        for (int j = 0; j < circle_num; ++j) {
-            soft_constraint_idxs.push_back(offset + j);
-            soft_Zu_weights.push_back(config_.corridor_soft_quadratic_weight);
-            soft_zu_weights.push_back(config_.corridor_soft_linear_weight);
-        }
-        offset += circle_num;
-        if (inject_comfort_corridor) {
-            // 静态舒适走廊：Zu=zu 耦合的额外软约束。
-            for (int j = 0; j < static_constraints_per_step; ++j) {
-                soft_constraint_idxs.push_back(offset + j);
-                soft_Zu_weights.push_back(config_.static_corridor_soft_weight);
-                soft_zu_weights.push_back(config_.static_corridor_soft_weight);
-            }
-        }
-        ns_per_step = static_cast<int>(soft_constraint_idxs.size());
+    // 由声明行确定每个节点的软约束，预装的硬行保持原状。
+    const int ng_max = stc_SQP::strategy_internal::computeOcpNgMax(mutable_ocp);
+    int ns_per_step =
+        mutable_ocp.terminal
+            ? static_cast<int>(mutable_ocp.terminal->soft_rows.size())
+            : 0;
+    for (const auto& segment : mutable_ocp.segments()) {
+        ns_per_step =
+            std::max(ns_per_step, static_cast<int>(segment.soft_rows.size()));
     }
-    // ng_max 由 mutable_ocp 各段实际 ng() 之和求最大值得出。
-    ng_max = stc_SQP::strategy_internal::computeOcpNgMax(mutable_ocp);
 
     auto qp_solver = std::make_unique<stc_SQP::HPIPMQPSolver>(
         total_steps, nx, nu, nx, nu, ng_max, ns_per_step, cond_n);
@@ -260,29 +274,14 @@ NmpcSolver::Result NmpcSolver::solveOcp(const stc_SQP::MultiStageOCP& ocp,
 
     // QPData 对象池：按 (N, nx, nu, ng_max) 缓存，避免反复分配。
     {
-        auto cache_key = std::make_tuple(total_steps, nx, nu, ng_max);
+        std::lock_guard<std::mutex> guard(CACHE_MUTEX);
+        const auto cache_key = std::make_tuple(total_steps, nx, nu, ng_max);
         auto it = qp_data_cache_.find(cache_key);
         if (it != qp_data_cache_.end()) {
             solver.setExternalQPData(std::move(it->second));
             qp_data_cache_.erase(it);
         }
     }
-
-    // HPIPM 原生软约束：按各自权重独立软化。
-    stc_SQP::SoftConstraintConfig soft_cfg;
-    soft_cfg.ns = ns_per_step;
-    soft_cfg.idxs = soft_constraint_idxs;
-    soft_cfg.Zl.resize(ns_per_step);
-    soft_cfg.Zu.resize(ns_per_step);
-    soft_cfg.zl.resize(ns_per_step);
-    soft_cfg.zu.resize(ns_per_step);
-    for (int j = 0; j < ns_per_step; ++j) {
-        soft_cfg.Zl[j] = 0.0;
-        soft_cfg.zl[j] = 0.0;
-        soft_cfg.Zu[j] = soft_Zu_weights[j];
-        soft_cfg.zu[j] = soft_zu_weights[j];
-    }
-    solver.options().soft_constraint_config = std::move(soft_cfg);
 
     Result result;
     try {
@@ -299,11 +298,13 @@ NmpcSolver::Result NmpcSolver::solveOcp(const stc_SQP::MultiStageOCP& ocp,
         LOG_FMT_ERROR("NmpcSolver: SQP solve threw exception: {}", e.what());
         result.converged = false;
     }
+    result.report = solver.report();
     // 将 QPData 归还对象池
     {
         auto cached = solver.takeQPData();
         if (cached) {
-            auto cache_key = std::make_tuple(total_steps, nx, nu, ng_max);
+            std::lock_guard<std::mutex> guard(CACHE_MUTEX);
+            const auto cache_key = std::make_tuple(total_steps, nx, nu, ng_max);
             qp_data_cache_[cache_key] = std::move(cached);
         }
     }
@@ -338,7 +339,7 @@ NmpcSolver::Result NmpcSolver::solveOcp(const stc_SQP::MultiStageOCP& ocp,
         }
 
         // 碰撞深度（纯诊断）
-        double max_collision_depth = 0.0;
+        double minimum = std::numeric_limits<double>::infinity();
         for (const auto& x : result.trajectory.x) {
             const double px = x(0), py = x(1), theta = x(2);
             const double c = std::cos(theta), s = std::sin(theta);
@@ -346,12 +347,12 @@ NmpcSolver::Result NmpcSolver::solveOcp(const stc_SQP::MultiStageOCP& ocp,
                 const double wx = px + local.x() * c - local.y() * s;
                 const double wy = py + local.x() * s + local.y() * c;
                 const double dist = esdf_map.getDist(wx, wy);
-                const double depth = circle_radius_ - dist;
-                if (depth > max_collision_depth) max_collision_depth = depth;
+                minimum = std::min(minimum, dist - circle_radius_);
             }
         }
 
-        // 长度变化（纯诊断）
+        result.clearance = minimum;
+        const double max_collision_depth = std::max(0.0, -minimum);
         double init_len = 0.0, opt_len = 0.0;
         for (std::size_t i = 1; i < init_guess.x.size(); ++i)
             init_len += std::hypot(init_guess.x[i](0) - init_guess.x[i - 1](0),
@@ -372,18 +373,24 @@ NmpcSolver::Result NmpcSolver::solveOcp(const stc_SQP::MultiStageOCP& ocp,
         // 终点收敛质量检查
         if (!result.trajectory.x.empty()) {
             const auto& term_state = result.trajectory.x.back();
-            const double term_pos_err =
-                std::hypot(term_state(0) - init_guess.x.back()(0),
-                           term_state(1) - init_guess.x.back()(1));
-            const double term_head_err_rad = std::abs(std::remainder(
-                term_state(2) - init_guess.x.back()(2), 2.0 * M_PI));
-            const double term_head_err_deg = term_head_err_rad * 180.0 / M_PI;
+            Eigen::Vector3d goal = init_guess.x.back().head<3>();
+            if (timed && ocp.terminal->p.size() == stc_SQP::STAGE_PARAM_DIM) {
+                const auto& p = ocp.terminal->p;
+                goal << p(3), p(4), p(1);
+            }
+            const double term_pos_err = (term_state.head<2>() - goal.head<2>()).norm();
+            const double term_head_err_deg = std::abs(std::remainder(
+                term_state(2) - goal(2), 2.0 * M_PI)) * RAD2DEG;
+            result.position_error = term_pos_err;
+            result.heading_error_deg = term_head_err_deg;
+            result.terminal_passed = true;
             LOG_FMT_INFO(
                 "NmpcSolver terminal: pos_err={:.4f}m head_err={:.2f}deg",
                 term_pos_err, term_head_err_deg);
             // 质量门：超出阈值标记不收敛
             if (config_.terminal_position_error_threshold > 0 &&
                 term_pos_err > config_.terminal_position_error_threshold) {
+                result.terminal_passed = false;
                 result.converged = false;
                 LOG_FMT_WARN(
                     "NmpcSolver terminal position error {:.4f}m exceeds "
@@ -393,6 +400,7 @@ NmpcSolver::Result NmpcSolver::solveOcp(const stc_SQP::MultiStageOCP& ocp,
             if (config_.terminal_heading_error_threshold_deg > 0 &&
                 term_head_err_deg >
                     config_.terminal_heading_error_threshold_deg) {
+                result.terminal_passed = false;
                 result.converged = false;
                 LOG_FMT_WARN(
                     "NmpcSolver terminal heading error {:.2f}deg exceeds "
